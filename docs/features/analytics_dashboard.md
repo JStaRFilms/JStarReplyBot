@@ -27,9 +27,9 @@ The Analytics Dashboard provides real-time visibility into the bot's performance
 
 ### 4. Leads Captured
 - **Definition:** Potential sales opportunities detected in conversation.
-- **Logic:** Heuristic keyword matching (Regex) on OUTGOING messages.
+- **Logic:** Heuristic keyword matching (Regex) on **INCOMING and OUTGOING** messages.
 - **Keywords:** `price`, `cost`, `how much`, `buy`, `interested`, `purchase`
-- **Note:** This is a conservative estimate based on the bot successfully addressing these topics.
+- **Note:** This tracks both user interest (Incoming) and bot/owner sales engagement (Outgoing).
 
 ## Data Flow
 ```mermaid
