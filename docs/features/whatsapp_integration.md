@@ -42,5 +42,9 @@ To prevent bans, the bot mimics human behavior:
 - **Message Splitting:** Long messages (>500 chars) are split into up to 3 natural sentences.
 - **Draft Mode:** If enabled, messages are saved to DB (`drafts`) instead of sent, waiting for user approval in the UI.
 
+### 5. Analytics Tracking
+- **Integration:** Calls `AnalyticsService.trackMessage()` after every successful sent reply.
+- **Metrics:** Updates counts for `MessagesSent`, `TimeSaved`, and `CustomersHelped` in real-time.
+
 ## Data Flow
 `Incoming Message` -> `Smart Queue (Aggregation)` -> `AI Processing` -> `Safe Mode Delay` -> `Send`

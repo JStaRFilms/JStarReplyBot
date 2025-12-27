@@ -306,9 +306,13 @@ const SettingsSchema = zod.z.object({
   safeModeEnabled: zod.z.boolean().default(true),
   minDelay: zod.z.number().min(3).max(30).default(5),
   maxDelay: zod.z.number().min(5).max(60).default(15),
-  systemPrompt: zod.z.string().default(
-    "You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly."
-  ),
+  // Identity & Persona
+  identity: zod.z.object({
+    mode: zod.z.enum(["me", "assistant"]).default("assistant"),
+    customInstructions: zod.z.string().default("")
+  }).default({}),
+  // Legacy (Deprecated in favor of identity.customInstructions)
+  systemPrompt: zod.z.string().default(""),
   licenseKey: zod.z.string().optional(),
   blacklist: zod.z.array(zod.z.string()).default([]),
   whitelist: zod.z.array(zod.z.string()).default([]),
@@ -326,6 +330,7 @@ const SettingsSchema = zod.z.object({
   // New Features
   voiceEnabled: zod.z.boolean().default(false),
   visionEnabled: zod.z.boolean().default(false),
+  // Personas (Legacy - to be removed)
   personas: zod.z.array(zod.z.object({
     id: zod.z.string(),
     name: zod.z.string(),
@@ -551,12 +556,17 @@ const defaultData = {
   stats: {
     messagesSent: 0,
     timeSavedMinutes: 0,
-    leadsCaptured: 0
+    leadsCaptured: 0,
+    customersHelped: 0,
+    uniqueContactIds: [],
+    lastResetDate: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "",
+    dailyUniqueContactIds: []
   },
   documents: [],
   catalog: [],
   drafts: [],
   messageContexts: {},
+  sessions: {},
   styleProfile: {
     global: {
       vocabulary: [],
@@ -578,7 +588,31 @@ async function initDatabase() {
   const adapter = new JSONFile(dbPath);
   db$2 = new Low(adapter, defaultData);
   await db$2.read();
-  db$2.data = { ...defaultData, ...db$2.data };
+  db$2.data = {
+    ...defaultData,
+    ...db$2.data,
+    sessions: {
+      ...defaultData.sessions,
+      ...db$2.data?.sessions || {}
+    },
+    settings: {
+      ...defaultData.settings,
+      ...db$2.data?.settings || {},
+      identity: {
+        // Ensure identity exists during migration
+        ...defaultData.settings.identity,
+        ...db$2.data?.settings?.identity || {}
+      }
+    },
+    stats: {
+      ...defaultData.stats,
+      ...db$2.data?.stats || {}
+    },
+    styleProfile: {
+      ...defaultData.styleProfile,
+      ...db$2.data?.styleProfile || {}
+    }
+  };
   await db$2.write();
 }
 function getDb() {
@@ -616,6 +650,35 @@ async function incrementStats(updates) {
   if (updates.leadsCaptured) {
     db2.data.stats.leadsCaptured += updates.leadsCaptured;
   }
+  await db2.write();
+  return db2.data.stats;
+}
+async function trackInteraction(contactId) {
+  const db2 = getDb();
+  await db2.read();
+  const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "";
+  let isNew = false;
+  let isNewToday = false;
+  if (!db2.data.stats.uniqueContactIds.includes(contactId)) {
+    db2.data.stats.uniqueContactIds.push(contactId);
+    db2.data.stats.customersHelped += 1;
+    isNew = true;
+  }
+  if (db2.data.stats.lastResetDate !== today) {
+    db2.data.stats.lastResetDate = today;
+    db2.data.stats.dailyUniqueContactIds = [contactId];
+    isNewToday = true;
+  } else if (!db2.data.stats.dailyUniqueContactIds.includes(contactId)) {
+    db2.data.stats.dailyUniqueContactIds.push(contactId);
+    isNewToday = true;
+  }
+  await db2.write();
+  return { isNew, isNewToday };
+}
+async function saveStats(updates) {
+  const db2 = getDb();
+  await db2.read();
+  db2.data.stats = { ...db2.data.stats, ...updates };
   await db2.write();
   return db2.data.stats;
 }
@@ -731,6 +794,25 @@ async function saveStyleProfile(profile) {
   await db2.write();
   return db2.data.styleProfile;
 }
+async function getSession(contactId) {
+  const db2 = getDb();
+  await db2.read();
+  return db2.data.sessions?.[contactId] || null;
+}
+async function updateSession(contactId, updates) {
+  const db2 = getDb();
+  await db2.read();
+  if (!db2.data.sessions) db2.data.sessions = {};
+  const existing = db2.data.sessions[contactId] || {
+    contactId,
+    lastInteractionTime: 0,
+    metadata: {}
+  };
+  const updated = { ...existing, ...updates, contactId };
+  db2.data.sessions[contactId] = updated;
+  await db2.write();
+  return updated;
+}
 const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
   __proto__: null,
   addCatalogItem,
@@ -742,6 +824,7 @@ const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty
   getDocuments,
   getDrafts,
   getMessageContext,
+  getSession,
   getSettings,
   getStats,
   getStyleProfile,
@@ -751,10 +834,13 @@ const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty
   removeDraft,
   saveMessageContext,
   saveSettings,
+  saveStats,
   saveStyleProfile,
   seedDatabase,
+  trackInteraction,
   updateCatalogItem,
-  updateDraft
+  updateDraft,
+  updateSession
 }, Symbol.toStringTag, { value: "Module" }));
 const logs = [];
 const MAX_LOGS = 1e3;
@@ -1537,7 +1623,11 @@ class AnalyticsService {
   static instance;
   messageHistory = [];
   MAX_HISTORY_SIZE = 1e4;
+  broadcast;
   constructor() {
+  }
+  setBroadcast(fn) {
+    this.broadcast = fn;
   }
   static getInstance() {
     if (!AnalyticsService.instance) {
@@ -1554,7 +1644,47 @@ class AnalyticsService {
       return;
     }
     const now = Date.now();
+    const dateStr = (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "";
     const messageLength = messageText ? messageText.length : 0;
+    const currentStats = await getStats();
+    let uniqueContacts = new Set(currentStats.uniqueContactIds || []);
+    let dailyContacts = new Set(currentStats.dailyUniqueContactIds || []);
+    let lastReset = currentStats.lastResetDate;
+    let leads = currentStats.leadsCaptured || 0;
+    let customersHelped = currentStats.customersHelped || 0;
+    let statsUpdated = false;
+    if (lastReset !== dateStr) {
+      dailyContacts.clear();
+      lastReset = dateStr;
+      statsUpdated = true;
+    }
+    if (!uniqueContacts.has(contactId)) {
+      uniqueContacts.add(contactId);
+      customersHelped++;
+      statsUpdated = true;
+    }
+    if (!dailyContacts.has(contactId)) {
+      dailyContacts.add(contactId);
+      statsUpdated = true;
+    }
+    if (direction === "sent" && messageText) {
+      const leadKeywords = /price|cost|how much|buy|interested|purchase/i;
+      if (leadKeywords.test(messageText)) {
+        leads++;
+        statsUpdated = true;
+        log("INFO", `Lead Detected: ${contactId}`);
+      }
+    }
+    if (statsUpdated) {
+      await saveStats({
+        uniqueContactIds: Array.from(uniqueContacts),
+        dailyUniqueContactIds: Array.from(dailyContacts),
+        lastResetDate: lastReset,
+        customersHelped,
+        leadsCaptured: leads
+      });
+    }
+    log("INFO", `Analytics Debug: Updated Stats? ${statsUpdated}. Unique Contacts: ${uniqueContacts.size}. Daily: ${dailyContacts.size}`);
     const analyticsEntry = {
       messageId,
       timestamp: now,
@@ -1577,8 +1707,21 @@ class AnalyticsService {
     }
     if (direction === "sent") {
       await incrementStats({ messagesSent: 1 });
+      const { trackInteraction: trackInteraction2 } = await Promise.resolve().then(() => db$3);
+      await trackInteraction2(contactId);
       const timeSaved = this.calculateTimeSaved(messageLength, wasAutoReplied);
       await incrementStats({ timeSavedMinutes: timeSaved });
+    }
+    if (direction === "received" && messageText) {
+      const leadKeywords = /price|cost|how much|buy|interested|purchase|pay|account/i;
+      if (leadKeywords.test(messageText)) {
+        await incrementStats({ leadsCaptured: 1 });
+        log("INFO", `Lead Detected: ${contactId}`);
+      }
+    }
+    if (this.broadcast) {
+      const freshStats = await getStats();
+      this.broadcast("stats:on-update", freshStats);
     }
     log("INFO", `Tracked ${direction} message for ${contactId} (${messageLength} chars)`);
   }
@@ -3147,6 +3290,34 @@ function registerIpcHandlers(whatsappClient) {
     }
   });
 }
+const SESSION_TIMEOUT_MS = 30 * 60 * 1e3;
+const sessionManager = {
+  async getActiveSession(contactId) {
+    const session = await getSession(contactId);
+    if (!session) return null;
+    const now = Date.now();
+    if (now - session.lastInteractionTime > SESSION_TIMEOUT_MS) {
+      log("INFO", `Session timed out for ${contactId}`);
+      await updateSession(contactId, {
+        currentTopic: void 0,
+        lastInteractionTime: now
+      });
+      return { ...session, currentTopic: void 0, lastInteractionTime: now };
+    }
+    return session;
+  },
+  async updateSessionTopic(contactId, topic) {
+    await updateSession(contactId, {
+      currentTopic: topic,
+      lastInteractionTime: Date.now()
+    });
+  },
+  async touchSession(contactId) {
+    await updateSession(contactId, {
+      lastInteractionTime: Date.now()
+    });
+  }
+};
 let groq = null;
 function getGroq() {
   if (!groq) {
@@ -3168,8 +3339,39 @@ async function generateAIReply(userMessage, systemPrompt, history = [], multimod
     const profile = settings.businessProfile;
     let personalContextBlock = "";
     let moodContextBlock = "";
+    let sessionBlock = "";
     let responseGuidanceBlock = "";
-    if (edition === "personal" && contactId) ;
+    if (edition === "personal" && contactId) {
+      const moodResult = await moodDetectionService.detectMood(userMessage, contactId);
+      if (moodResult.confidence > 0.5) {
+        moodContextBlock = `
+--- MOOD ANALYSIS ---
+Detected Emotion: ${moodResult.emotion} (Confidence: ${(moodResult.confidence * 100).toFixed(0)}%)
+Tone: ${moodResult.tone}
+Keywords: ${moodResult.keywords.join(", ")}
+Suggestions: ${moodResult.suggestions.join("; ")}
+--- END MOOD ANALYSIS ---`;
+      }
+      const personalContext = await personalContextService.getPersonalContext(
+        contactId,
+        contactName,
+        userMessage
+      );
+      if (personalContext) {
+        personalContextBlock = `
+--- PERSONAL CONTEXT ---
+Contact Category: ${personalContext.category || "General"}
+Personal Notes: ${personalContext.personalNotes.join("; ") || "None"}
+Recent Topics: ${personalContext.conversationHistory.topics.join(", ") || "None"}
+--- END PERSONAL CONTEXT ---`;
+        const toneAdjustment = personalContextService.getResponseToneAdjustment(personalContext);
+        responseGuidanceBlock = `
+--- RESPONSE GUIDANCE ---
+Preferred Tone: ${toneAdjustment.tone}
+Adjustments: ${toneAdjustment.adjustments.join("; ")}
+--- END RESPONSE GUIDANCE ---`;
+      }
+    }
     const catalog = await getCatalog();
     const catalogBlock = catalog.length > 0 ? `
 
@@ -3184,7 +3386,6 @@ ${context.join("\n\n")}
 --- END KNOWLEDGE ---
 ` : "";
     const profileBlock = `
-You are ${botName}, a helpful AI assistant working for ${profile.name || "our business"}.
 Industry: ${profile.industry || "General"}
 Target Audience: ${profile.targetAudience}
 Tone: ${profile.tone}
@@ -3209,8 +3410,7 @@ RESPOND BASED ON THE [TYPE] AND [INTENT]:
 --- END MEDIA CONTEXT ---
 ` : "";
     const styleBlock = styleContext ? `
---- STYLE INSTRUCTIONS (OWNER VOICE) ---
-You are replying as "JStar" but attempting to mimic the owner's texting style.
+--- STYLE INSTRUCTIONS (YOUR VOICE) ---
 Vocabulary: Use these words/phrases if natural: ${styleContext.vocabulary.join(", ")}
 Sentence Style: ${styleContext.patterns.sentenceStyle} length sentences.
 Emoji Usage: ${styleContext.patterns.emojiUsage === "none" ? "NO emojis" : `Use ${styleContext.patterns.emojiUsage} emojis`}.
@@ -3222,38 +3422,58 @@ Sample Messages (Mimic this vibe):
 ${styleContext.sampleMessages.map((m) => `"${m}"`).join("\n")}
 --- END STYLE INSTRUCTIONS ---
 ` : "";
-    const fullSystemPrompt = `${systemPrompt}
+    const identityMode = settings.identity?.mode || "assistant";
+    const customInstructions = settings.identity?.customInstructions || "";
+    let baseIdentityPrompt = "";
+    if (identityMode === "me") {
+      baseIdentityPrompt = `
+You are the business owner taking over this chat.
+You are NOT an AI assistant. You are a real person.
+Your name is ${botName} (or whatever you prefer, but don't introduce yourself unless asked).
+
+INSTRUCTIONS:
+1. REPLY EXACTLY AS THE OWNER WOULD.
+2. SKIP pleasantries like "How can I help you?". Just get to the point.
+3. OBEY the [STYLE INSTRUCTIONS] strictly to match the owner's voice.
+4. If the user asks about products, answer naturally.
+`;
+    } else {
+      baseIdentityPrompt = `
+You are ${botName}, a helpful AI assistant working for ${profile.name || "our business"}.
 ${profileBlock}
+
+INSTRUCTIONS:
+1. Be helpful, professional, and consistent with the [Tone: ${profile.tone}].
+2. Always use ${currency} for prices.
+3. Identify yourself as an assistant if asked.
+`;
+    }
+    const fullSystemPrompt = `${systemPrompt || ""}
+${baseIdentityPrompt}
+
+${styleBlock}
+${customInstructions ? `
+--- CUSTOM RULES ---
+${customInstructions}
+--- END RULES ---
+` : ""}
+
 ${catalogBlock}
 ${contextBlock}
 ${historyBlock}
 ${moodContextBlock}
 ${personalContextBlock}
+${sessionBlock}
 ${responseGuidanceBlock}
 ${multimodalBlock}
-${styleBlock}
 
-IMPORTANT INSTRUCTIONS:
-1. Your name is ${botName}. You are NOT the business owner, you work for them.
-2. ALWAYS use ${currency} for currency (e.g. ${currency}1,000). Never use '$' unless explicitly asked.
-3. STRICTLY ADHERE TO THE PRODUCT CATALOG. Do not invent products or sell items mentioned in the generic description unless they explicitly appear in the CATALOG list.
-4. If a user asks for a product not in the catalog, politely say you don't have it and offer an alternative from the catalog.
-5. Keep responses concise and friendly (under 200 characters if possible)
-6. If you detect the user is asking about a specific product, mention it naturally
-7. If the user seems frustrated (sentiment: high), be extra empathetic
-8. Never admit you are an AI unless directly asked
-9. Use natural, conversational language
-10. Match the specified Tone (${profile.tone}) in your writing style.
-11. If MEDIA CONTEXT is provided, TREAT IT AS DIRECT USER INPUT. Do NOT say "I see you sent an image" or "According to the analysis". React naturally. (e.g., If the image contains a "Merry Christmas" flyer, reply "Merry Christmas!"; if it shows a product, answer questions about it).
-12. USE PERSONAL CONTEXT when available to make responses more relevant and personalized. Consider the contact's category, mood, and preferences.
-13. ADJUST TONE based on mood detection and personal context guidance.
-
-Analyze the user's message for:
-- Sentiment level (low/medium/high frustration)
-- Product intent (what product/service they're asking about)
-- Mood and emotional state (if Personal edition)
-
-Respond with a helpful reply.`;
+IMPORTANT FINAL INSTRUCTIONS:
+1. Keep responses concise (under 200 chars if possible) unless explaining something.
+2. If MEDIA CONTEXT is provided, react naturally to it.
+3. USE PERSONAL CONTEXT to personalize the reply.
+4. DETECT INTENT: If buying, mention product availability from CATALOG.
+5. TOPIC TRACKING: Determine the main topic (e.g., Cars, Food, General). Append it to the end of your response as: [TOPIC: the_topic].
+`;
     let textResponse = "";
     if (licenseStatus === "active" && licenseKey) {
       log("INFO", "Using Gatekeeper (Licensed) via fetch");
@@ -3298,14 +3518,38 @@ Respond with a helpful reply.`;
       });
       textResponse = result.text;
     }
+    const topicMatch = textResponse.match(/\[TOPIC:\s*(.*?)\]$/);
+    let detectedTopic = void 0;
+    if (topicMatch && topicMatch[1]) {
+      detectedTopic = topicMatch[1].trim();
+      textResponse = textResponse.replace(topicMatch[0], "").trim();
+      if (contactId && detectedTopic) {
+        await sessionManager.updateSessionTopic(contactId, detectedTopic);
+      }
+    } else if (contactId) {
+      await sessionManager.touchSession(contactId);
+    }
     const sentiment = detectSentiment(userMessage);
     const productIntent = detectProductIntent(userMessage);
-    if (edition === "personal" && contactId) ;
+    if (edition === "personal" && contactId) {
+      await analyticsService.trackMessage(
+        `msg_${Date.now()}`,
+        // Generate message ID
+        "sent",
+        contactId,
+        contactName,
+        textResponse,
+        true,
+        // wasAutoReplied
+        textResponse
+      );
+    }
     log("AI", `Generated reply (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
     return {
       text: textResponse,
       sentiment,
-      productIntent
+      productIntent,
+      topic: detectedTopic
     };
   } catch (error) {
     log("ERROR", `AI generation failed: ${error}`);
@@ -4190,6 +4434,13 @@ class WhatsAppClient {
         const rawName = msg._data?.notifyName || msg._data?.pushname;
         contactName = rawName || contactNumber;
       }
+      await analyticsService.trackMessage(
+        msg.id._serialized,
+        "received",
+        contactNumber,
+        contactName,
+        msg.body
+      );
       let multimodalContext = "";
       if (msg.hasMedia) {
         try {
@@ -4389,7 +4640,17 @@ If in doubt, choose [NO_REPLY_NEEDED].
       let reply;
       try {
         const effectivePrompt = collaborativePrompt + settings.systemPrompt;
-        reply = await generateAIReply(combinedQuery, effectivePrompt, history, combinedMultimodal, styleContext);
+        reply = await generateAIReply(
+          combinedQuery,
+          effectivePrompt,
+          history,
+          combinedMultimodal,
+          styleContext,
+          contactNumber,
+          // contactId
+          contactName
+          // contactName
+        );
       } catch (aiError) {
         const errorStr = String(aiError);
         log("ERROR", `AI Gen Failed: ${errorStr}`);
@@ -4529,21 +4790,26 @@ If in doubt, choose [NO_REPLY_NEEDED].
           return false;
         }
       }
+      let sentMsg;
       if (i === 0 && replyMode === "quote") {
-        await msg.reply(messageText);
+        sentMsg = await msg.reply(messageText);
       } else {
-        await chat.sendMessage(messageText);
+        sentMsg = await chat.sendMessage(messageText);
       }
       log("INFO", `Sent reply ${i + 1}/${messages.length}`);
-    }
-    try {
-      await incrementStats({
-        messagesSent: messages.length,
-        timeSavedMinutes: 1
-        // Assume 1 min saved per reply
-      });
-    } catch (statsError) {
-      log("ERROR", `Failed to update stats: ${statsError}`);
+      try {
+        await analyticsService.trackMessage(
+          sentMsg.id._serialized,
+          "sent",
+          chatId.replace("@c.us", ""),
+          void 0,
+          messageText,
+          true,
+          messageText
+        );
+      } catch (statsError) {
+        log("ERROR", `Failed to update stats: ${statsError}`);
+      }
     }
     return true;
   }
@@ -4731,6 +4997,11 @@ function createWindow() {
   exports.mainWindow.webContents.setWindowOpenHandler((details) => {
     electron.shell.openExternal(details.url);
     return { action: "deny" };
+  });
+  analyticsService.setBroadcast((channel, data) => {
+    if (exports.mainWindow && !exports.mainWindow.isDestroyed()) {
+      exports.mainWindow.webContents.send(channel, data);
+    }
   });
   if (is.dev && process.env["ELECTRON_RENDERER_URL"]) {
     exports.mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"]);

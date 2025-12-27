@@ -95,9 +95,9 @@ export default function Home() {
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <MetricCard
                     label="Customers Helped"
-                    value={stats.messagesSent > 0 ? Math.floor(stats.messagesSent / 2) : 0} // Approx logic
+                    value={stats.customersHelped || 0}
                     icon={Users}
-                    trend="+4 Today"
+                    trend={`+${stats.dailyUniqueContactIds?.length || 0} Today`}
                     trendColor="emerald"
                 />
                 <MetricCard
@@ -107,7 +107,7 @@ export default function Home() {
                 />
                 <MetricCard
                     label="Time Saved"
-                    value={formatDuration(Math.floor(stats.messagesSent * 1.5))} // Approx 1.5m per msg
+                    value={formatDuration(stats.timeSavedMinutes || 0)}
                     icon={Clock}
                 />
                 <MetricCard

@@ -2,7 +2,7 @@ import { app } from 'electron'
 import { join } from 'path'
 import { Low } from 'lowdb'
 import { JSONFile } from 'lowdb/node'
-import type { Settings, Stats, KnowledgeDocument, DraftMessage, CatalogItem, StyleProfile } from '../shared/types'
+import type { Settings, Stats, KnowledgeDocument, DraftMessage, CatalogItem, StyleProfile, SessionState } from '../shared/types'
 import { SettingsSchema } from '../shared/types'
 import { generateSeedData } from './seed-data'
 
@@ -13,6 +13,7 @@ interface DatabaseSchema {
     catalog: CatalogItem[]
     drafts: DraftMessage[]
     messageContexts: Record<string, string> // messageId -> description
+    sessions: Record<string, SessionState> // contactId -> SessionState
     styleProfile: StyleProfile
 }
 
@@ -21,12 +22,17 @@ const defaultData: DatabaseSchema = {
     stats: {
         messagesSent: 0,
         timeSavedMinutes: 0,
-        leadsCaptured: 0
+        leadsCaptured: 0,
+        customersHelped: 0,
+        uniqueContactIds: [],
+        lastResetDate: new Date().toISOString().split('T')[0] ?? '',
+        dailyUniqueContactIds: []
     },
     documents: [],
     catalog: [],
     drafts: [],
     messageContexts: {},
+    sessions: {},
     styleProfile: {
         global: {
             vocabulary: [],
@@ -53,8 +59,31 @@ export async function initDatabase(): Promise<void> {
 
     await db.read()
 
-    // Ensure defaults exist
-    db.data = { ...defaultData, ...db.data }
+    // Ensure defaults exist (Deep merge for settings and stats)
+    db.data = {
+        ...defaultData,
+        ...db.data,
+        sessions: {
+            ...defaultData.sessions,
+            ...(db.data?.sessions || {})
+        },
+        settings: {
+            ...defaultData.settings,
+            ...(db.data?.settings || {}),
+            identity: { // Ensure identity exists during migration
+                ...defaultData.settings.identity,
+                ...(db.data?.settings?.identity || {})
+            }
+        },
+        stats: {
+            ...defaultData.stats,
+            ...(db.data?.stats || {})
+        },
+        styleProfile: {
+            ...defaultData.styleProfile,
+            ...(db.data?.styleProfile || {})
+        }
+    }
     await db.write()
 }
 
@@ -104,6 +133,44 @@ export async function incrementStats(updates: Partial<Stats>): Promise<Stats> {
         db.data.stats.leadsCaptured += updates.leadsCaptured
     }
 
+    await db.write()
+    return db.data.stats
+}
+
+export async function trackInteraction(contactId: string): Promise<{ isNew: boolean, isNewToday: boolean }> {
+    const db = getDb()
+    await db.read()
+
+    const today = new Date().toISOString().split('T')[0] ?? ''
+    let isNew = false
+    let isNewToday = false
+
+    // Check Total Unique
+    if (!db.data.stats.uniqueContactIds.includes(contactId)) {
+        db.data.stats.uniqueContactIds.push(contactId)
+        db.data.stats.customersHelped += 1
+        isNew = true
+    }
+
+    // Check Daily Unique
+    if (db.data.stats.lastResetDate !== today) {
+        // Reset for new day
+        db.data.stats.lastResetDate = today
+        db.data.stats.dailyUniqueContactIds = [contactId]
+        isNewToday = true
+    } else if (!db.data.stats.dailyUniqueContactIds.includes(contactId)) {
+        db.data.stats.dailyUniqueContactIds.push(contactId)
+        isNewToday = true
+    }
+
+    await db.write()
+    return { isNew, isNewToday }
+}
+
+export async function saveStats(updates: Partial<Stats>): Promise<Stats> {
+    const db = getDb()
+    await db.read()
+    db.data.stats = { ...db.data.stats, ...updates }
     await db.write()
     return db.data.stats
 }
@@ -261,4 +328,31 @@ export async function saveStyleProfile(profile: Partial<StyleProfile>): Promise<
     db.data.styleProfile = { ...db.data.styleProfile, ...profile }
     await db.write()
     return db.data.styleProfile
+}
+
+
+// ============ Session State ============
+export async function getSession(contactId: string): Promise<SessionState | null> {
+    const db = getDb()
+    await db.read()
+    return db.data.sessions?.[contactId] || null
+}
+
+export async function updateSession(contactId: string, updates: Partial<SessionState>): Promise<SessionState> {
+    const db = getDb()
+    await db.read()
+
+    if (!db.data.sessions) db.data.sessions = {}
+
+    const existing = db.data.sessions[contactId] || {
+        contactId,
+        lastInteractionTime: 0,
+        metadata: {}
+    }
+
+    const updated = { ...existing, ...updates, contactId } // Ensure contactId stays
+    db.data.sessions[contactId] = updated
+
+    await db.write()
+    return updated
 }

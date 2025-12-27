@@ -10,9 +10,13 @@ zod.z.object({
   safeModeEnabled: zod.z.boolean().default(true),
   minDelay: zod.z.number().min(3).max(30).default(5),
   maxDelay: zod.z.number().min(5).max(60).default(15),
-  systemPrompt: zod.z.string().default(
-    "You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly."
-  ),
+  // Identity & Persona
+  identity: zod.z.object({
+    mode: zod.z.enum(["me", "assistant"]).default("assistant"),
+    customInstructions: zod.z.string().default("")
+  }).default({}),
+  // Legacy (Deprecated in favor of identity.customInstructions)
+  systemPrompt: zod.z.string().default(""),
   licenseKey: zod.z.string().optional(),
   blacklist: zod.z.array(zod.z.string()).default([]),
   whitelist: zod.z.array(zod.z.string()).default([]),
@@ -30,6 +34,7 @@ zod.z.object({
   // New Features
   voiceEnabled: zod.z.boolean().default(false),
   visionEnabled: zod.z.boolean().default(false),
+  // Personas (Legacy - to be removed)
   personas: zod.z.array(zod.z.object({
     id: zod.z.string(),
     name: zod.z.string(),

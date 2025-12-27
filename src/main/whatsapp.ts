@@ -12,6 +12,7 @@ import { embedMessage, recallMemory, getRecentHistory } from './services/convers
 import { ownerInterceptService } from './services/owner-intercept.service'
 import { styleProfileService } from './services/style-profile.service'
 import { ContactManagementService } from './services/contact-management.service'
+import { analyticsService } from './services/analytics.service'
 import { FEATURE_DEFAULTS } from '../shared/config/features'
 import type { ConnectionStatus, DraftMessage, Settings } from '../shared/types'
 import { IPC_CHANNELS } from '../shared/types'
@@ -265,6 +266,15 @@ export class WhatsAppClient {
                 const rawName = msg._data?.notifyName || msg._data?.pushname
                 contactName = rawName || contactNumber
             }
+
+            // Track analytics for received message
+            await analyticsService.trackMessage(
+                msg.id._serialized,
+                'received',
+                contactNumber,
+                contactName,
+                msg.body
+            )
 
             // MULTIMODAL HANDLING
             let multimodalContext = ''
@@ -534,7 +544,15 @@ If in doubt, choose [NO_REPLY_NEEDED].
             let reply
             try {
                 const effectivePrompt = collaborativePrompt + settings.systemPrompt
-                reply = await generateAIReply(combinedQuery, effectivePrompt, history, combinedMultimodal, styleContext)
+                reply = await generateAIReply(
+                    combinedQuery,
+                    effectivePrompt,
+                    history,
+                    combinedMultimodal,
+                    styleContext,
+                    contactNumber, // contactId
+                    contactName    // contactName
+                )
             } catch (aiError) {
                 const errorStr = String(aiError)
                 log('ERROR', `AI Gen Failed: ${errorStr}`)
@@ -731,24 +749,30 @@ If in doubt, choose [NO_REPLY_NEEDED].
                 }
             }
 
+            let sentMsg: Message;
             // Send with quote (FR-016) - only quote if replyMode is 'quote' AND it's the first message
             if (i === 0 && replyMode === 'quote') {
-                await msg.reply(messageText)
+                sentMsg = await msg.reply(messageText)
             } else {
-                await chat.sendMessage(messageText)
+                sentMsg = await chat.sendMessage(messageText)
             }
 
             log('INFO', `Sent reply ${i + 1}/${messages.length}`)
-        }
 
-        // Update stats
-        try {
-            await incrementStats({
-                messagesSent: messages.length,
-                timeSavedMinutes: 1 // Assume 1 min saved per reply
-            })
-        } catch (statsError) {
-            log('ERROR', `Failed to update stats: ${statsError}`)
+            // Track analytics for sent message
+            try {
+                await analyticsService.trackMessage(
+                    sentMsg.id._serialized,
+                    'sent',
+                    chatId.replace('@c.us', ''),
+                    undefined,
+                    messageText,
+                    true,
+                    messageText
+                )
+            } catch (statsError) {
+                log('ERROR', `Failed to update stats: ${statsError}`)
+            }
         }
 
         return true // Successfully sent

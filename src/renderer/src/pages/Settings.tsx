@@ -15,7 +15,7 @@ export default function SettingsPage() {
     const { settings, updateSettings } = useSettingsStore()
     const [licenseKey, setLicenseKey] = useState(settings?.licenseKey || '')
     const [isValidating, setIsValidating] = useState(false)
-    const [systemPrompt, setSystemPrompt] = useState(settings?.systemPrompt || '')
+    const [identity, setIdentity] = useState(settings?.identity || { mode: 'assistant' as const, customInstructions: '' })
     const [contacts, setContacts] = useState([])
 
     // Business Edition Features
@@ -72,7 +72,7 @@ export default function SettingsPage() {
     const handleSave = async () => {
         setSaveStatus('idle')
         const newSettings = {
-            systemPrompt,
+            identity,
             licenseKey,
             businessProfile,
             botName,
@@ -494,32 +494,67 @@ export default function SettingsPage() {
                         </div>
                     </div>
 
-                    {/* Persona Management */}
+                    {/* Identity Controls */}
                     <div className="space-y-4">
                         <div className="flex items-center justify-between">
                             <label className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                                Active Persona
+                                Identity Mode
                             </label>
-                            <div className="flex bg-slate-100 dark:bg-white/5 p-1 rounded-lg">
-                                {/* Simple Persona Switcher for now - purely visual if we don't implement full CRUD yet */}
-                                <button className="px-3 py-1 bg-white dark:bg-white/10 shadow-sm rounded text-xs font-semibold text-slate-700 dark:text-white">
-                                    Default
+                            <div className="bg-slate-100 dark:bg-black/20 p-1 rounded-lg flex items-center gap-1">
+                                <button
+                                    onClick={() => setIdentity(prev => ({ ...prev, mode: 'assistant' }))}
+                                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity.mode === 'assistant'
+                                        ? 'bg-white dark:bg-surface-700 shadow text-brand-600'
+                                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                                        }`}
+                                >
+                                    Assistant (Bot)
                                 </button>
-                                <button className="px-3 py-1 text-xs font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
-                                    + New
+                                <button
+                                    onClick={() => setIdentity(prev => ({ ...prev, mode: 'me' }))}
+                                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity.mode === 'me'
+                                        ? 'bg-white dark:bg-surface-700 shadow text-brand-600'
+                                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                                        }`}
+                                >
+                                    Me (Owner)
                                 </button>
                             </div>
                         </div>
 
-                        <textarea
-                            value={systemPrompt}
-                            onChange={(e) => setSystemPrompt(e.target.value)}
-                            placeholder="You are a helpful assistant..."
-                            className="w-full h-32 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none font-mono text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors"
-                        />
-                        <p className="text-xs text-slate-500">
-                            Define the AI's personality. {settings.voiceEnabled ? 'This also applies to Voice Note replies.' : ''}
-                        </p>
+                        {/* Visual Explanation */}
+                        <div className={`p-3 rounded-lg border text-xs ${identity.mode === 'assistant'
+                            ? 'bg-blue-50/50 border-blue-100 text-blue-700 dark:bg-blue-500/10 dark:border-blue-500/20 dark:text-blue-300'
+                            : 'bg-purple-50/50 border-purple-100 text-purple-700 dark:bg-purple-500/10 dark:border-purple-500/20 dark:text-purple-300'
+                            }`}>
+                            {identity.mode === 'assistant' ? (
+                                <p><strong>Assistant Mode:</strong> The bot will introduce itself as {botName} and use the Business Profile tone. Best for support.</p>
+                            ) : (
+                                <p><strong>Owner Mode:</strong> The bot will pretend to be YOU. It uses your Style Profile (emojis, sentence length) and skips introductions. Best for personal replies.</p>
+                            )}
+                        </div>
+
+                        {/* Custom Instructions */}
+                        <div className="space-y-2 pt-2">
+                            <div className="flex justify-between">
+                                <label className="text-xs font-medium text-slate-500 uppercase tracking-wider">
+                                    Custom Rules
+                                </label>
+                                {identity.mode === 'me' && (
+                                    <span className="text-[10px] bg-brand-100 text-brand-700 px-2 py-0.5 rounded-full">
+                                        Applied on top of Style Profile
+                                    </span>
+                                )}
+                            </div>
+                            <textarea
+                                value={identity.customInstructions}
+                                onChange={(e) => setIdentity(prev => ({ ...prev, customInstructions: e.target.value }))}
+                                placeholder={identity.mode === 'assistant'
+                                    ? "e.g. Never mention price directly, always ask for a budget first."
+                                    : "e.g. I never use exclamation marks. I hate emojis."}
+                                className="w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-3 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none"
+                            />
+                        </div>
                     </div>
                 </div>
             </Section>

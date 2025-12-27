@@ -10,6 +10,7 @@ import { registerIpcHandlers } from './ipc'
 import { WhatsAppClient } from './whatsapp'
 import { initDatabase } from './db'
 import { log } from './logger'
+import { analyticsService } from './services/analytics.service'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -43,6 +44,13 @@ function createWindow(): void {
     mainWindow.webContents.setWindowOpenHandler((details) => {
         shell.openExternal(details.url)
         return { action: 'deny' }
+    })
+
+    // Initialize Analytics Broadcast
+    analyticsService.setBroadcast((channel, data) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(channel, data)
+        }
     })
 
     // Load dev server or production build

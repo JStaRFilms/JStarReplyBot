@@ -7,6 +7,7 @@ import { GlobalStyle } from '../shared/types'
 import { moodDetectionService } from './services/mood-detection.service'
 import { analyticsService } from './services/analytics.service'
 import { personalContextService } from './services/personal-context.service'
+import { sessionManager } from './services/session-manager.service'
 
 // Lazy-initialized after dotenv loads
 let groq: ReturnType<typeof createGroq> | null = null
@@ -28,6 +29,7 @@ interface AIReplyResult {
     text: string
     sentiment: 'low' | 'medium' | 'high'
     productIntent?: string
+    topic?: string
 }
 
 export async function generateAIReply(
@@ -51,6 +53,7 @@ export async function generateAIReply(
         // Personal Edition Features Integration
         let personalContextBlock = ''
         let moodContextBlock = ''
+        let sessionBlock = ''
         let responseGuidanceBlock = ''
 
         if (edition === 'personal' && contactId) {
@@ -103,7 +106,6 @@ Adjustments: ${toneAdjustment.adjustments.join('; ')}
 
         // Retrieve Business Profile
         const profileBlock = `
-You are ${botName}, a helpful AI assistant working for ${profile.name || 'our business'}.
 Industry: ${profile.industry || 'General'}
 Target Audience: ${profile.targetAudience}
 Tone: ${profile.tone}
@@ -119,8 +121,7 @@ ${profile.description}`
 
         const styleBlock = styleContext
             ? `
---- STYLE INSTRUCTIONS (OWNER VOICE) ---
-You are replying as "JStar" but attempting to mimic the owner's texting style.
+--- STYLE INSTRUCTIONS (YOUR VOICE) ---
 Vocabulary: Use these words/phrases if natural: ${styleContext.vocabulary.join(', ')}
 Sentence Style: ${styleContext.patterns.sentenceStyle} length sentences.
 Emoji Usage: ${styleContext.patterns.emojiUsage === 'none' ? 'NO emojis' : `Use ${styleContext.patterns.emojiUsage} emojis`}.
@@ -134,38 +135,60 @@ ${styleContext.sampleMessages.map(m => `"${m}"`).join('\n')}
 `
             : ''
 
-        const fullSystemPrompt = `${systemPrompt}
+        // IDENTITY MODE LOGIC
+        const identityMode = settings.identity?.mode || 'assistant'
+        const customInstructions = settings.identity?.customInstructions || ''
+
+        let baseIdentityPrompt = ''
+
+        if (identityMode === 'me') {
+            // "ACT AS ME" MODE
+            baseIdentityPrompt = `
+You are the business owner taking over this chat.
+You are NOT an AI assistant. You are a real person.
+Your name is ${botName} (or whatever you prefer, but don't introduce yourself unless asked).
+
+INSTRUCTIONS:
+1. REPLY EXACTLY AS THE OWNER WOULD.
+2. SKIP pleasantries like "How can I help you?". Just get to the point.
+3. OBEY the [STYLE INSTRUCTIONS] strictly to match the owner's voice.
+4. If the user asks about products, answer naturally.
+`
+        } else {
+            // "ACT AS ASSISTANT" MODE
+            baseIdentityPrompt = `
+You are ${botName}, a helpful AI assistant working for ${profile.name || 'our business'}.
 ${profileBlock}
+
+INSTRUCTIONS:
+1. Be helpful, professional, and consistent with the [Tone: ${profile.tone}].
+2. Always use ${currency} for prices.
+3. Identify yourself as an assistant if asked.
+`
+        }
+
+        const fullSystemPrompt = `${systemPrompt || ''}
+${baseIdentityPrompt}
+
+${styleBlock}
+${customInstructions ? `\n--- CUSTOM RULES ---\n${customInstructions}\n--- END RULES ---\n` : ''}
+
 ${catalogBlock}
 ${contextBlock}
 ${historyBlock}
 ${moodContextBlock}
 ${personalContextBlock}
+${sessionBlock}
 ${responseGuidanceBlock}
 ${multimodalBlock}
-${styleBlock}
 
-IMPORTANT INSTRUCTIONS:
-1. Your name is ${botName}. You are NOT the business owner, you work for them.
-2. ALWAYS use ${currency} for currency (e.g. ${currency}1,000). Never use '$' unless explicitly asked.
-3. STRICTLY ADHERE TO THE PRODUCT CATALOG. Do not invent products or sell items mentioned in the generic description unless they explicitly appear in the CATALOG list.
-4. If a user asks for a product not in the catalog, politely say you don't have it and offer an alternative from the catalog.
-5. Keep responses concise and friendly (under 200 characters if possible)
-6. If you detect the user is asking about a specific product, mention it naturally
-7. If the user seems frustrated (sentiment: high), be extra empathetic
-8. Never admit you are an AI unless directly asked
-9. Use natural, conversational language
-10. Match the specified Tone (${profile.tone}) in your writing style.
-11. If MEDIA CONTEXT is provided, TREAT IT AS DIRECT USER INPUT. Do NOT say "I see you sent an image" or "According to the analysis". React naturally. (e.g., If the image contains a "Merry Christmas" flyer, reply "Merry Christmas!"; if it shows a product, answer questions about it).
-12. USE PERSONAL CONTEXT when available to make responses more relevant and personalized. Consider the contact's category, mood, and preferences.
-13. ADJUST TONE based on mood detection and personal context guidance.
-
-Analyze the user's message for:
-- Sentiment level (low/medium/high frustration)
-- Product intent (what product/service they're asking about)
-- Mood and emotional state (if Personal edition)
-
-Respond with a helpful reply.`
+IMPORTANT FINAL INSTRUCTIONS:
+1. Keep responses concise (under 200 chars if possible) unless explaining something.
+2. If MEDIA CONTEXT is provided, react naturally to it.
+3. USE PERSONAL CONTEXT to personalize the reply.
+4. DETECT INTENT: If buying, mention product availability from CATALOG.
+5. TOPIC TRACKING: Determine the main topic (e.g., Cars, Food, General). Append it to the end of your response as: [TOPIC: the_topic].
+`
 
         let textResponse = ''
 
@@ -220,6 +243,23 @@ Respond with a helpful reply.`
             textResponse = result.text
         }
 
+        // Extract and strip Topic from response
+        const topicMatch = textResponse.match(/\[TOPIC:\s*(.*?)\]$/)
+        let detectedTopic: string | undefined = undefined
+
+        if (topicMatch && topicMatch[1]) {
+            detectedTopic = topicMatch[1].trim()
+            textResponse = textResponse.replace(topicMatch[0], '').trim()
+
+            // Update Session
+            if (contactId && detectedTopic) {
+                await sessionManager.updateSessionTopic(contactId, detectedTopic)
+            }
+        } else if (contactId) {
+            // Touch session even if no specific topic change
+            await sessionManager.touchSession(contactId)
+        }
+
         // Analyze response for sentiment and product intent
         const sentiment = detectSentiment(userMessage)
         const productIntent = detectProductIntent(userMessage)
@@ -242,7 +282,8 @@ Respond with a helpful reply.`
         return {
             text: textResponse,
             sentiment,
-            productIntent
+            productIntent,
+            topic: detectedTopic
         }
 
     } catch (error) {

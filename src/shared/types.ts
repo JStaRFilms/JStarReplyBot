@@ -10,9 +10,15 @@ export const SettingsSchema = z.object({
     safeModeEnabled: z.boolean().default(true),
     minDelay: z.number().min(3).max(30).default(5),
     maxDelay: z.number().min(5).max(60).default(15),
-    systemPrompt: z.string().default(
-        'You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly.'
-    ),
+    // Identity & Persona
+    identity: z.object({
+        mode: z.enum(['me', 'assistant']).default('assistant'),
+        customInstructions: z.string().default('')
+    }).default({}),
+
+    // Legacy (Deprecated in favor of identity.customInstructions)
+    systemPrompt: z.string().default(''),
+
     licenseKey: z.string().optional(),
     blacklist: z.array(z.string()).default([]),
     whitelist: z.array(z.string()).default([]),
@@ -31,6 +37,7 @@ export const SettingsSchema = z.object({
     // New Features
     voiceEnabled: z.boolean().default(false),
     visionEnabled: z.boolean().default(false),
+    // Personas (Legacy - to be removed)
     personas: z.array(z.object({
         id: z.string(),
         name: z.string(),
@@ -232,6 +239,11 @@ export interface Stats {
     messagesSent: number
     timeSavedMinutes: number
     leadsCaptured: number
+    customersHelped: number
+    // Tracking
+    uniqueContactIds: string[]
+    lastResetDate: string
+    dailyUniqueContactIds: string[]
 }
 
 // ============ Connection Status ============
@@ -344,6 +356,14 @@ export interface QueueProcessedEvent {
     timestamp: number
     status: 'sent' | 'failed' | 'skipped' | 'drafted'
     error?: string
+}
+
+// ============ Session State ============
+export interface SessionState {
+    contactId: string
+    currentTopic?: string
+    lastInteractionTime: number
+    metadata: Record<string, any>
 }
 
 // ============ IPC Payloads ============

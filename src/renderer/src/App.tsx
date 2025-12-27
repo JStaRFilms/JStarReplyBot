@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { Home, Link, Brain, Settings, FileText, Sun, Moon, ShoppingBag } from 'lucide-react'
 import { useAppStore, useSettingsStore, useStatsStore, useDraftsStore, useLogsStore, useDocumentsStore, useActivityStore, useCatalogStore, type ActivityEntry } from './store'
-import type { DraftMessage, LogEntry } from '../../shared/types'
+import type { DraftMessage, LogEntry, Stats } from '../../shared/types'
 import { useFeatureGating } from './hooks/useFeatureGating'
 import HomePage from './pages/Home'
 import ConnectPage from './pages/Connect'
@@ -101,6 +101,9 @@ export default function App() {
         const unsubActivity = window.electron.onActivity((activity: ActivityEntry) => {
             addActivity(activity)
         })
+        const unsubStats = window.electron.onStatsUpdate((stats: Stats) => {
+            setStats(stats)
+        })
 
         return () => {
             unsubQR()
@@ -109,6 +112,7 @@ export default function App() {
             unsubDraft()
             unsubLog()
             unsubActivity()
+            unsubStats()
         }
     }, [])
 
