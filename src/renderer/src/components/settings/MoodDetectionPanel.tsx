@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Brain, ToggleRight, ToggleLeft } from 'lucide-react'
+import { Brain } from 'lucide-react'
 
 interface MoodDetectionPanelProps {
     moodDetection: {

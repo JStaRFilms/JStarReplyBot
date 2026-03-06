@@ -3,6 +3,7 @@ import { z } from 'zod'
 // ============ Settings ============
 export const SettingsSchema = z.object({
     draftMode: z.boolean().default(true),
+    replyToUnreadBacklog: z.boolean().default(false),
     ignoreGroups: z.boolean().default(true),
     ignoreStatuses: z.boolean().default(true),
     unsavedContactsOnly: z.boolean().default(false),

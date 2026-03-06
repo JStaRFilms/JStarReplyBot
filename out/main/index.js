@@ -299,6 +299,7 @@ class JSONFile extends DataFile {
 }
 const SettingsSchema = zod.z.object({
   draftMode: zod.z.boolean().default(true),
+  replyToUnreadBacklog: zod.z.boolean().default(false),
   ignoreGroups: zod.z.boolean().default(true),
   ignoreStatuses: zod.z.boolean().default(true),
   unsavedContactsOnly: zod.z.boolean().default(false),
@@ -1259,10 +1260,8 @@ const styleProfileService = new StyleProfileService();
 class MoodDetectionService {
   static instance;
   emotionKeywords = {};
-  _toneModifiers = {};
   constructor() {
     this.initializeEmotionKeywords();
-    this.initializeToneModifiers();
   }
   static getInstance() {
     if (!MoodDetectionService.instance) {
@@ -1409,17 +1408,6 @@ class MoodDetectionService {
         "clarify",
         "🤔"
       ]
-    };
-  }
-  initializeToneModifiers() {
-    this._toneModifiers = {
-      "positive": 1,
-      "negative": -1,
-      "neutral": 0,
-      "excited": 1.2,
-      "calm": 0.5,
-      "urgent": 0.8,
-      "casual": 0.3
     };
   }
   /**
@@ -4261,6 +4249,7 @@ class WhatsAppClient {
   needsClientReset = false;
   connectionProbeId = 0;
   unreadPollTimer = null;
+  connectedAtMs = 0;
   seenMessageIds = /* @__PURE__ */ new Set();
   seenMessageOrder = [];
   queueService;
@@ -5088,6 +5077,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
     }
     log("INFO", source === "ready" ? "WhatsApp client is ready!" : "WhatsApp client marked connected via fallback probe");
     this.status = "connected";
+    this.connectedAtMs = Date.now();
     this.qrCodeDataUrl = null;
     this.startUnreadPolling();
     this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true);
@@ -5111,6 +5101,8 @@ If in doubt, choose [NO_REPLY_NEEDED].
       return;
     }
     try {
+      const settings = await getSettings();
+      const shouldReplyToUnreadBacklog = settings.replyToUnreadBacklog === true;
       const chats = await this.client.getChats();
       const unreadChats = chats.filter((chat) => {
         if (!chat || !chat.id?._serialized) return false;
@@ -5121,7 +5113,10 @@ If in doubt, choose [NO_REPLY_NEEDED].
         const unreadCount = Math.max(1, Math.min(chat.unreadCount || 1, 10));
         const messages = await chat.fetchMessages({ limit: unreadCount + 5 });
         const unreadMessages = messages.filter((msg) => !msg.fromMe).slice(-unreadCount);
-        for (const msg of unreadMessages) {
+        const eligibleMessages = unreadMessages.filter(
+          (msg) => shouldReplyToUnreadBacklog || this.isUnreadFallbackMessageEligible(msg)
+        );
+        for (const msg of eligibleMessages) {
           if (!this.registerSeenMessage(msg.id._serialized)) {
             continue;
           }
@@ -5132,6 +5127,13 @@ If in doubt, choose [NO_REPLY_NEEDED].
     } catch (error) {
       log("DEBUG", `Unread polling failed: ${error}`);
     }
+  }
+  isUnreadFallbackMessageEligible(msg) {
+    const messageTimestampMs = typeof msg.timestamp === "number" ? msg.timestamp * 1e3 : 0;
+    if (!messageTimestampMs || !this.connectedAtMs) {
+      return false;
+    }
+    return messageTimestampMs >= this.connectedAtMs;
   }
   registerSeenMessage(messageId) {
     if (!messageId) {

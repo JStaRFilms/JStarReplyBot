@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Edit, Trash2, Search, Users, Tag, Download, Upload, RefreshCw, TestTube, Bug, Database, BarChart3, Eye } from 'lucide-react'
+import { Edit, Trash2, Search, Users, Tag, Download, Upload, RefreshCw, TestTube, Bug, Database, Eye } from 'lucide-react'
 import { useFeatureGating } from '@/hooks/useFeatureGating'
 import { IPC_CHANNELS } from '../../../../shared/types'
 
@@ -40,8 +40,6 @@ export function ContactManagementPanel() {
     const [sortBy, setSortBy] = useState<'name' | 'lastContacted' | 'createdAt'>('name')
     const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc')
     const [systemStatus, setSystemStatus] = useState<ContactSystemStatus | null>(null)
-    const [debugMode, setDebugMode] = useState(false)
-    const [selectedContactId, setSelectedContactId] = useState<string | null>(null)
     const [debugInfo, setDebugInfo] = useState<any>(null)
 
     useEffect(() => {
@@ -151,7 +149,6 @@ export function ContactManagementPanel() {
             const result = await window.electron.ipcRenderer.invoke('contacts:get-debug-info', contactId)
             if (result.success) {
                 setDebugInfo(result.data)
-                setSelectedContactId(contactId)
             }
         } catch (error) {
             console.error('Failed to get debug info:', error)

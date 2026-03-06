@@ -20,11 +20,9 @@ export interface MoodProfile {
 export class MoodDetectionService {
     private static instance: MoodDetectionService
     private emotionKeywords: Record<string, string[]> = {}
-    private _toneModifiers: Record<string, number> = {}
 
     private constructor() {
         this.initializeEmotionKeywords()
-        this.initializeToneModifiers()
     }
 
     public static getInstance(): MoodDetectionService {
@@ -69,18 +67,6 @@ export class MoodDetectionService {
                 'confused', 'lost', 'don\'t understand', 'what', 'how', 'why',
                 'huh', '??', '???', 'explain', 'clarify', '🤔'
             ]
-        }
-    }
-
-    private initializeToneModifiers(): void {
-        this._toneModifiers = {
-            'positive': 1.0,
-            'negative': -1.0,
-            'neutral': 0.0,
-            'excited': 1.2,
-            'calm': 0.5,
-            'urgent': 0.8,
-            'casual': 0.3
         }
     }
 

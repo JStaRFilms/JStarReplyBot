@@ -27,6 +27,7 @@ export class WhatsAppClient {
     private needsClientReset = false
     private connectionProbeId = 0
     private unreadPollTimer: NodeJS.Timeout | null = null
+    private connectedAtMs = 0
     private seenMessageIds = new Set<string>()
     private seenMessageOrder: string[] = []
     private queueService: SmartQueueService
@@ -1118,6 +1119,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
             : 'WhatsApp client marked connected via fallback probe')
 
         this.status = 'connected'
+        this.connectedAtMs = Date.now()
         this.qrCodeDataUrl = null
         this.startUnreadPolling()
         this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true)
@@ -1146,6 +1148,8 @@ If in doubt, choose [NO_REPLY_NEEDED].
         }
 
         try {
+            const settings = await getSettings()
+            const shouldReplyToUnreadBacklog = settings.replyToUnreadBacklog === true
             const chats = await this.client.getChats()
             const unreadChats = chats.filter(chat => {
                 if (!chat || !chat.id?._serialized) return false
@@ -1159,8 +1163,11 @@ If in doubt, choose [NO_REPLY_NEEDED].
                 const unreadMessages = messages
                     .filter(msg => !msg.fromMe)
                     .slice(-unreadCount)
+                const eligibleMessages = unreadMessages.filter(msg =>
+                    shouldReplyToUnreadBacklog || this.isUnreadFallbackMessageEligible(msg)
+                )
 
-                for (const msg of unreadMessages) {
+                for (const msg of eligibleMessages) {
                     if (!this.registerSeenMessage(msg.id._serialized)) {
                         continue
                     }
@@ -1172,6 +1179,16 @@ If in doubt, choose [NO_REPLY_NEEDED].
         } catch (error) {
             log('DEBUG', `Unread polling failed: ${error}`)
         }
+    }
+
+    private isUnreadFallbackMessageEligible(msg: Message): boolean {
+        const messageTimestampMs = typeof msg.timestamp === 'number' ? msg.timestamp * 1000 : 0
+
+        if (!messageTimestampMs || !this.connectedAtMs) {
+            return false
+        }
+
+        return messageTimestampMs >= this.connectedAtMs
     }
 
     private registerSeenMessage(messageId: string): boolean {

@@ -3,6 +3,7 @@ const electron = require("electron");
 const zod = require("zod");
 zod.z.object({
   draftMode: zod.z.boolean().default(true),
+  replyToUnreadBacklog: zod.z.boolean().default(false),
   ignoreGroups: zod.z.boolean().default(true),
   ignoreStatuses: zod.z.boolean().default(true),
   unsavedContactsOnly: zod.z.boolean().default(false),

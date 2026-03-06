@@ -366,6 +366,13 @@ export default function SettingsPage() {
                     />
 
                     <ToggleRow
+                        title="Reply to Unread Backlog"
+                        description="If off, the bot only auto-replies to messages that arrive after startup. Turn on only if you want it to sweep older unread chats too."
+                        checked={settings.replyToUnreadBacklog}
+                        onChange={(v) => handleToggle('replyToUnreadBacklog', v)}
+                    />
+
+                    <ToggleRow
                         title="Voice Note Handling"
                         description="Transcribe and reply to incoming voice notes (Uses Groq/Gemini)."
                         checked={settings.voiceEnabled}

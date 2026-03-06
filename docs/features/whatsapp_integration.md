@@ -18,7 +18,12 @@ The core of JStarReplyBot is the integration with WhatsApp Web via `whatsapp-web
 ### 2. Message Handling
 - **Listeners:**
   - `message`: Triggers the processing pipeline.
+  - `message_create`: Tracks owner-sent messages only (`fromMe`) for interception logic.
   - `message_revoke_everyone`: Removes message from Smart Queue if it was pending.
+- **Unread Fallback Polling:**
+  - A background poll checks unread chats as a safety net.
+  - `replyToUnreadBacklog = false` means only messages received after the current bot startup are eligible through this fallback path.
+  - `replyToUnreadBacklog = true` restores backlog sweeping for older unread chats.
 - **Filters:**
   - `fromMe`: Ignored.
   - `ignoreGroups`: Configurable.
