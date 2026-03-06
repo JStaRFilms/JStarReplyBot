@@ -4786,9 +4786,6 @@ class WhatsAppClient {
     try {
       const settings = await getSettings();
       if (msg.fromMe) return;
-      if (settings.ignoreGroups && msg.from.includes("@g.us")) return;
-      if (settings.ignoreGroups && msg.from.includes("@g.us")) return;
-      if (settings.ignoreStatuses && msg.from.includes("@broadcast") && !msg.from.includes("@newsletter")) return;
       if (msg.from.includes("@newsletter")) return;
       const ignoredTypes = ["e2e_notification", "call_log", "protocol", "gp2", "notification_template", "ciphertext", "revoked"];
       if (ignoredTypes.includes(msg.type)) return;
@@ -4803,7 +4800,7 @@ class WhatsAppClient {
         return;
       }
       let contactName = "Unknown";
-      let contactNumber = msg.from.replace("@c.us", "");
+      let contactNumber = this.normalizeContactId(msg.from);
       if (contact) {
         contactName = contact.name || contact.pushname || contact.number || contactNumber;
         contactNumber = contact.number || contactNumber;
@@ -4888,7 +4885,7 @@ class WhatsAppClient {
   async syncContactFromMessage(msg) {
     try {
       let contactName = "Unknown";
-      let contactNumber = msg.from.replace("@c.us", "");
+      let contactNumber = this.normalizeContactId(msg.from);
       let isSaved = false;
       let contact;
       try {
@@ -4919,7 +4916,7 @@ class WhatsAppClient {
     if (messages.length === 0) return { status: "skipped" };
     const lastMsg = messages[messages.length - 1];
     if (!lastMsg) return { status: "skipped" };
-    const contactNumber = lastMsg.from.replace("@c.us", "");
+    const contactNumber = this.normalizeContactId(lastMsg.from);
     try {
       let chat;
       try {
@@ -5111,12 +5108,17 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
   }
   shouldReply(msg, settings, contact) {
     if (msg.fromMe) return false;
-    const senderNumber = msg.from.replace("@c.us", "");
-    if (settings.blacklist.includes(msg.from) || settings.blacklist.includes(senderNumber)) {
+    if (this.isContactInList(settings.blacklist, msg, contact)) {
       log("DEBUG", `Blocked by blacklist: ${msg.from}`);
       return false;
     }
-    if (settings.whitelist.includes(msg.from) || settings.whitelist.includes(senderNumber)) {
+    const whitelistEnabled = settings.whitelist.length > 0;
+    const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact);
+    if (whitelistEnabled) {
+      if (!isWhitelisted) {
+        log("DEBUG", `Blocked by whitelist-only mode: ${msg.from}`);
+        return false;
+      }
       log("DEBUG", `Allowed by whitelist: ${msg.from}`);
       return true;
     }
@@ -5135,8 +5137,30 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
     }
     return true;
   }
+  isContactInList(list, msg, contact) {
+    if (list.length === 0) return false;
+    const comparableIds = this.getComparableContactIds(msg, contact);
+    return list.some((entry) => comparableIds.has(this.normalizeContactToken(entry)));
+  }
+  getComparableContactIds(msg, contact) {
+    const comparableIds = /* @__PURE__ */ new Set();
+    comparableIds.add(this.normalizeContactToken(msg.from));
+    comparableIds.add(this.normalizeContactToken(this.normalizeContactId(msg.from)));
+    if (contact?.number) {
+      comparableIds.add(this.normalizeContactToken(contact.number));
+    }
+    return comparableIds;
+  }
+  normalizeContactToken(value) {
+    const trimmed = value.trim().replace(/[\s+]/g, "").toLowerCase();
+    const atIndex = trimmed.indexOf("@");
+    if (atIndex === -1) {
+      return trimmed;
+    }
+    return trimmed.slice(0, atIndex);
+  }
   normalizeContactId(chatId) {
-    return chatId.replace("@c.us", "");
+    return this.normalizeContactToken(chatId);
   }
   markAutomatedOutgoing(chatId) {
     const existing = this.automatedOutgoingGuards.get(chatId);
@@ -5197,7 +5221,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         await analyticsService.trackMessage(
           sentMsg.id._serialized,
           "sent",
-          chatId.replace("@c.us", ""),
+          this.normalizeContactId(chatId),
           void 0,
           messageText,
           true,

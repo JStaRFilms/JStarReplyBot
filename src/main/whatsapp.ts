@@ -260,10 +260,7 @@ export class WhatsAppClient {
             // but we keep this check as a safety net
             if (msg.fromMe) return
 
-            // Pre-check for simple filters
-            if (settings.ignoreGroups && msg.from.includes('@g.us')) return
-            if (settings.ignoreGroups && msg.from.includes('@g.us')) return
-            if (settings.ignoreStatuses && msg.from.includes('@broadcast') && !msg.from.includes('@newsletter')) return
+            // Newsletter messages are never eligible for automation.
             if (msg.from.includes('@newsletter')) return
 
             // Ignore system messages and non-chat types
@@ -289,7 +286,7 @@ export class WhatsAppClient {
 
             // Improved Name Resolution
             let contactName = 'Unknown'
-            let contactNumber = msg.from.replace('@c.us', '')
+            let contactNumber = this.normalizeContactId(msg.from)
 
             if (contact) {
                 contactName = contact.name || contact.pushname || contact.number || contactNumber
@@ -395,7 +392,7 @@ export class WhatsAppClient {
     private async syncContactFromMessage(msg: Message): Promise<void> {
         try {
             let contactName = 'Unknown'
-            let contactNumber = msg.from.replace('@c.us', '')
+            let contactNumber = this.normalizeContactId(msg.from)
             let isSaved = false
 
             // Try to get contact details
@@ -437,7 +434,7 @@ export class WhatsAppClient {
         // Use the last message for context (chat ID, timestamp, etc.)
         const lastMsg = messages[messages.length - 1]
         if (!lastMsg) return { status: 'skipped' }
-        const contactNumber = lastMsg.from.replace('@c.us', '')
+        const contactNumber = this.normalizeContactId(lastMsg.from)
 
         try {
             let chat
@@ -687,36 +684,34 @@ export class WhatsAppClient {
     }
 
     private shouldReply(msg: Message, settings: Settings, contact?: Contact): boolean {
-        // 1. Ignore own messages (Always)
         if (msg.fromMe) return false
 
-        // 2. Blacklist Check (Always Ignore)
-        // Check exact match or raw number match
-        const senderNumber = msg.from.replace('@c.us', '')
-        if (settings.blacklist.includes(msg.from) || settings.blacklist.includes(senderNumber)) {
+        if (this.isContactInList(settings.blacklist, msg, contact)) {
             log('DEBUG', `Blocked by blacklist: ${msg.from}`)
             return false
         }
 
-        // 3. Whitelist Check (Always Allow / Priority)
-        // If whitelisted, we skip other filters (Groups, Statuses, Unsaved Only)
-        if (settings.whitelist.includes(msg.from) || settings.whitelist.includes(senderNumber)) {
+        const whitelistEnabled = settings.whitelist.length > 0
+        const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact)
+
+        if (whitelistEnabled) {
+            if (!isWhitelisted) {
+                log('DEBUG', `Blocked by whitelist-only mode: ${msg.from}`)
+                return false
+            }
+
             log('DEBUG', `Allowed by whitelist: ${msg.from}`)
             return true
         }
 
-        // 4. Ignore groups if setting enabled
         if (settings.ignoreGroups && msg.from.includes('@g.us')) {
             return false
         }
 
-        // 5. Ignore status broadcasts if setting enabled
         if (settings.ignoreStatuses && msg.from.includes('@broadcast')) {
             return false
         }
 
-        // 6. Unsaved Contacts Only check
-        // "Unsaved" means NOT in my contacts AND no name in phonebook
         if (settings.unsavedContactsOnly) {
             const isSaved = contact?.isMyContact || (contact?.name && contact?.name !== contact?.number)
             if (isSaved) {
@@ -728,8 +723,39 @@ export class WhatsAppClient {
         return true
     }
 
+    private isContactInList(list: string[], msg: Message, contact?: Contact): boolean {
+        if (list.length === 0) return false
+
+        const comparableIds = this.getComparableContactIds(msg, contact)
+
+        return list.some(entry => comparableIds.has(this.normalizeContactToken(entry)))
+    }
+
+    private getComparableContactIds(msg: Message, contact?: Contact): Set<string> {
+        const comparableIds = new Set<string>()
+        comparableIds.add(this.normalizeContactToken(msg.from))
+        comparableIds.add(this.normalizeContactToken(this.normalizeContactId(msg.from)))
+
+        if (contact?.number) {
+            comparableIds.add(this.normalizeContactToken(contact.number))
+        }
+
+        return comparableIds
+    }
+
+    private normalizeContactToken(value: string): string {
+        const trimmed = value.trim().replace(/[\s+]/g, '').toLowerCase()
+        const atIndex = trimmed.indexOf('@')
+
+        if (atIndex === -1) {
+            return trimmed
+        }
+
+        return trimmed.slice(0, atIndex)
+    }
+
     private normalizeContactId(chatId: string): string {
-        return chatId.replace('@c.us', '')
+        return this.normalizeContactToken(chatId)
     }
 
     private markAutomatedOutgoing(chatId: string): void {
@@ -813,7 +839,7 @@ export class WhatsAppClient {
                 await analyticsService.trackMessage(
                     sentMsg.id._serialized,
                     'sent',
-                    chatId.replace('@c.us', ''),
+                    this.normalizeContactId(chatId),
                     undefined,
                     messageText,
                     true,
