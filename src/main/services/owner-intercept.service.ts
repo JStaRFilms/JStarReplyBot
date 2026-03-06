@@ -36,6 +36,7 @@ export class OwnerInterceptService {
      */
     onOwnerMessage(chatId: string, msg: Message, mediaContext?: string): void {
         const existing = this.activeChats.get(chatId)
+        const contactId = chatId.replace('@c.us', '')
 
         log('INFO', `[OwnerIntercept] Owner messaged ${chatId}: "${msg.body.substring(0, 50)}..."${mediaContext ? ' [with media]' : ''}`)
 
@@ -49,7 +50,7 @@ export class OwnerInterceptService {
 
         // Style Learning: Persist owner message to memory (include media context if present)
         const messageToEmbed = mediaContext ? `${msg.body}\n[Media: ${mediaContext}]` : msg.body
-        embedMessage(chatId, 'owner', messageToEmbed)
+        embedMessage(contactId, 'owner', messageToEmbed)
             .catch(err => log('ERROR', `[OwnerIntercept] Failed to embed owner message: ${err}`))
     }
 

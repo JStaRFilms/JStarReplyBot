@@ -34,8 +34,7 @@ export default function SettingsPage() {
     const [contactCategories, setContactCategories] = useState(settings?.contactCategories || [])
     const [moodDetection, setMoodDetection] = useState(settings?.moodDetection || {
         enabled: true,
-        sensitivity: 'medium' as const,
-        autoRespond: false
+        sensitivity: 'medium' as const
     })
     const [personalAnalytics, setPersonalAnalytics] = useState(settings?.personalAnalytics || {
         enabled: true,
@@ -287,7 +286,6 @@ export default function SettingsPage() {
                         moodDetection={moodDetection}
                         onToggleEnabled={(enabled) => setMoodDetection(prev => ({ ...prev, enabled }))}
                         onSetSensitivity={(sensitivity) => setMoodDetection(prev => ({ ...prev, sensitivity }))}
-                        onToggleAutoRespond={(autoRespond) => setMoodDetection(prev => ({ ...prev, autoRespond }))}
                     />
                 </Section>
             )}

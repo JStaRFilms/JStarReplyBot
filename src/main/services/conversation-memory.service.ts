@@ -8,6 +8,7 @@
 import { app } from 'electron'
 import { join } from 'path'
 import { log } from '../logger'
+import { embedWithGemini } from './gemini-embedding.service'
 
 // LanceDB dynamic import (ESM)
 let lancedb: typeof import('@lancedb/lancedb') | null = null
@@ -121,18 +122,12 @@ async function getEmbedding(text: string): Promise<number[]> {
     }
 
     // 2. Fallback to Local Gemini Key
-    const { GoogleGenerativeAI } = await import('@google/generative-ai')
-    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || ''
-
-    if (!apiKey) {
-        log('WARN', 'No Gemini API key for conversation memory embedding')
+    try {
+        return await embedWithGemini(text)
+    } catch (error) {
+        log('ERROR', `Conversation memory Gemini embed error: ${error}`)
         return []
     }
-
-    const genAI = new GoogleGenerativeAI(apiKey)
-    const model = genAI.getGenerativeModel({ model: 'text-embedding-004' })
-    const result = await model.embedContent(text)
-    return result.embedding.values
 }
 
 // ============ Core Functions ============

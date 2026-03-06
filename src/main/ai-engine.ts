@@ -1,291 +1,201 @@
-import { createGroq } from '@ai-sdk/groq'
-import { generateText } from 'ai'
-import { log } from './logger'
 import { retrieveContext } from './knowledge-base'
 import { getSettings, getCatalog } from './db'
-import { GlobalStyle } from '../shared/types'
-import { moodDetectionService } from './services/mood-detection.service'
-import { analyticsService } from './services/analytics.service'
-import { personalContextService } from './services/personal-context.service'
-import { sessionManager } from './services/session-manager.service'
+import { log } from './logger'
+import { generateModelText } from './services/llm-text.service'
+import type {
+    ConversationJudgeResult,
+    GlobalStyle,
+    ThreadLifecycleState
+} from '../shared/types'
 
-// Lazy-initialized after dotenv loads
-let groq: ReturnType<typeof createGroq> | null = null
-
-function getGroq() {
-    if (!groq) {
-        const apiKey = process.env.GROQ_API_KEY || ''
-        if (!apiKey) {
-            log('WARN', 'No GROQ_API_KEY found in .env.local')
-        } else {
-            log('INFO', `Groq API key loaded (${apiKey.substring(0, 8)}...)`)
-        }
-        groq = createGroq({ apiKey })
-    }
-    return groq
+interface AIReplyRequest {
+    userMessage: string
+    systemPrompt?: string
+    history?: { role: 'user' | 'model'; content: string }[]
+    multimodalContext?: string
+    styleContext?: GlobalStyle
+    contactId?: string
+    contactName?: string
+    judgeResult: ConversationJudgeResult
+    threadState: ThreadLifecycleState
+    ownerReplyHistory?: string[]
+    deliveryMode?: 'auto_reply' | 'draft'
 }
 
 interface AIReplyResult {
     text: string
     sentiment: 'low' | 'medium' | 'high'
     productIntent?: string
-    topic?: string
 }
 
-export async function generateAIReply(
-    userMessage: string,
-    systemPrompt: string,
-    history: { role: 'user' | 'model'; content: string }[] = [],
-    multimodalContext?: string,
-    styleContext?: GlobalStyle,
-    contactId?: string,
-    contactName?: string
-): Promise<AIReplyResult | null> {
-    try {
-        // Retrieve relevant context from knowledge base (RAG)
-        const context = await retrieveContext(userMessage)
+function buildStyleBlock(styleContext?: GlobalStyle, judgeResult?: ConversationJudgeResult): string {
+    const styleLines: string[] = []
 
-        // Retrieve Settings (for Profile + Currency)
-        const settings = await getSettings()
-        const { botName, currency, licenseKey, licenseStatus, edition } = settings
-        const profile = settings.businessProfile
+    if (styleContext) {
+        styleLines.push(`Vocabulary you may reuse if natural: ${styleContext.vocabulary.join(', ') || 'None'}`)
+        styleLines.push(`Sentence style: ${styleContext.patterns.sentenceStyle}`)
+        styleLines.push(`Emoji usage: ${styleContext.patterns.emojiUsage}`)
+        styleLines.push(`Drop final period: ${styleContext.patterns.endsWithPeriod ? 'no' : 'yes'}`)
+        styleLines.push(`Known banned phrases: ${styleContext.bannedPhrases.join(', ') || 'None'}`)
 
-        // Personal Edition Features Integration
-        let personalContextBlock = ''
-        let moodContextBlock = ''
-        let sessionBlock = ''
-        let responseGuidanceBlock = ''
-
-        if (edition === 'personal' && contactId) {
-            // 1. Mood Detection
-            const moodResult = await moodDetectionService.detectMood(userMessage, contactId)
-            if (moodResult.confidence > 0.5) {
-                moodContextBlock = `
---- MOOD ANALYSIS ---
-Detected Emotion: ${moodResult.emotion} (Confidence: ${(moodResult.confidence * 100).toFixed(0)}%)
-Tone: ${moodResult.tone}
-Keywords: ${moodResult.keywords.join(', ')}
-Suggestions: ${moodResult.suggestions.join('; ')}
---- END MOOD ANALYSIS ---`
-            }
-
-            // 2. Personal Context
-            const personalContext = await personalContextService.getPersonalContext(
-                contactId,
-                contactName,
-                userMessage
-            )
-
-            if (personalContext) {
-                personalContextBlock = `
---- PERSONAL CONTEXT ---
-Contact Category: ${personalContext.category || 'General'}
-Personal Notes: ${personalContext.personalNotes.join('; ') || 'None'}
-Recent Topics: ${personalContext.conversationHistory.topics.join(', ') || 'None'}
---- END PERSONAL CONTEXT ---`
-
-                // 3. Response Guidance
-                const toneAdjustment = personalContextService.getResponseToneAdjustment(personalContext)
-                responseGuidanceBlock = `
---- RESPONSE GUIDANCE ---
-Preferred Tone: ${toneAdjustment.tone}
-Adjustments: ${toneAdjustment.adjustments.join('; ')}
---- END RESPONSE GUIDANCE ---`
-            }
+        if (styleContext.sampleMessages.length > 0) {
+            styleLines.push('Grounding samples:')
+            styleLines.push(...styleContext.sampleMessages.slice(0, 5).map(message => `- ${message}`))
         }
+    }
 
-        // Retrieve Catalog (Lite Index)
-        const catalog = await getCatalog()
+    if (judgeResult) {
+        styleLines.push(`Judge-approved cues to mirror: ${judgeResult.styleCuesToMirror.join(', ') || 'None'}`)
+        styleLines.push(`Judge-approved cliches to avoid: ${judgeResult.clichesToAvoid.join(', ') || 'None'}`)
+    }
+
+    if (styleLines.length === 0) {
+        return ''
+    }
+
+    return `\n--- STYLE PROFILE ---\n${styleLines.join('\n')}\n--- END STYLE PROFILE ---\n`
+}
+
+export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyResult | null> {
+    const {
+        userMessage,
+        systemPrompt = '',
+        history = [],
+        multimodalContext,
+        styleContext,
+        judgeResult,
+        threadState,
+        ownerReplyHistory = [],
+        deliveryMode = 'auto_reply'
+    } = request
+
+    if (threadState.status === 'paused' || threadState.status === 'dead') {
+        return null
+    }
+
+    try {
+        const [context, settings, catalog] = await Promise.all([
+            retrieveContext(userMessage),
+            getSettings(),
+            getCatalog()
+        ])
+
+        const { botName, currency, edition } = settings
+        const profile = settings.businessProfile
+        const styleBlock = buildStyleBlock(styleContext, judgeResult)
+
         const catalogBlock = catalog.length > 0
-            ? `\n\n--- PRODUCT CATALOG ---\n${catalog.map(c => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.inStock ? 'In Stock' : 'Out of Stock'}`).join('\n')}\n--- END CATALOG ---\n`
+            ? `\n--- PRODUCT CATALOG ---\n${catalog.map(c => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.inStock ? 'In Stock' : 'Out of Stock'}`).join('\n')}\n--- END PRODUCT CATALOG ---\n`
             : ''
 
         const contextBlock = context.length > 0
-            ? `\n\n--- BUSINESS KNOWLEDGE ---\n${context.join('\n\n')}\n--- END KNOWLEDGE ---\n`
+            ? `\n--- KNOWLEDGE ---\n${context.join('\n\n')}\n--- END KNOWLEDGE ---\n`
             : ''
 
-        // Retrieve Business Profile
-        const profileBlock = `
-Industry: ${profile.industry || 'General'}
-Target Audience: ${profile.targetAudience}
-Tone: ${profile.tone}
-${profile.description}`
-
         const historyBlock = history.length > 0
-            ? `\n\n--- CONVERSATION HISTORY ---\n${history.map(m => `${m.role === 'user' ? 'User' : 'You'}: ${m.content}`).join('\n')}\n--- END HISTORY ---\n`
+            ? `\n--- RECENT THREAD HISTORY ---\n${history.map(item => `${item.role === 'user' ? 'Contact' : 'Prior reply'}: ${item.content}`).join('\n')}\n--- END THREAD HISTORY ---\n`
+            : ''
+
+        const ownerHistoryBlock = ownerReplyHistory.length > 0
+            ? `\n--- OWNER REPLY HISTORY ---\n${ownerReplyHistory.slice(0, 5).map(message => `- ${message}`).join('\n')}\n--- END OWNER REPLY HISTORY ---\n`
             : ''
 
         const multimodalBlock = multimodalContext
-            ? `\n\n--- MEDIA CONTEXT ---\nThe user shared media. Here is the analysis:\n${multimodalContext}\n\nRESPOND BASED ON THE [TYPE] AND [INTENT]:\n- MEME: React to the humor/mood, don't describe the image. Just vibe with it.\n- PRODUCT: Answer questions about the product naturally.\n- SCREENSHOT: Respond to the content shown.\n- SELFIE: Compliment or engage naturally.\n--- END MEDIA CONTEXT ---\n`
+            ? `\n--- MEDIA CONTEXT ---\n${multimodalContext}\n--- END MEDIA CONTEXT ---\n`
             : ''
 
-        const styleBlock = styleContext
-            ? `
---- STYLE INSTRUCTIONS (YOUR VOICE) ---
-Vocabulary: Use these words/phrases if natural: ${styleContext.vocabulary.join(', ')}
-Sentence Style: ${styleContext.patterns.sentenceStyle} length sentences.
-Emoji Usage: ${styleContext.patterns.emojiUsage === 'none' ? 'NO emojis' : `Use ${styleContext.patterns.emojiUsage} emojis`}.
-Ends with Period: ${styleContext.patterns.endsWithPeriod ? 'YES' : 'NO (drop final period)'}.
-
-Banned Phrases: ${styleContext.bannedPhrases.join(', ')}
-
-Sample Messages (Mimic this vibe):
-${styleContext.sampleMessages.map(m => `"${m}"`).join('\n')}
---- END STYLE INSTRUCTIONS ---
+        const judgeBlock = `
+--- JUDGE OUTPUT ---
+Primary mood: ${judgeResult.primaryMood}
+Mood confidence: ${judgeResult.moodConfidence.toFixed(2)}
+Session state: ${judgeResult.sessionState}
+Continuity reason: ${judgeResult.continuityReason}
+Tone guidance: ${judgeResult.toneGuidance}
+Should auto reply: ${judgeResult.shouldAutoReply ? 'yes' : 'no'}
+Should create draft: ${judgeResult.shouldCreateDraft ? 'yes' : 'no'}
+Should pause thread: ${judgeResult.shouldPauseThread ? 'yes' : 'no'}
+Handover reason: ${judgeResult.handoverReason || 'None'}
+--- END JUDGE OUTPUT ---
 `
-            : ''
 
-        // IDENTITY MODE LOGIC
         const identityMode = settings.identity?.mode || 'assistant'
         const customInstructions = settings.identity?.customInstructions || ''
 
-        let baseIdentityPrompt = ''
-
-        if (identityMode === 'me') {
-            // "ACT AS ME" MODE
-            baseIdentityPrompt = `
-You are the business owner taking over this chat.
-You are NOT an AI assistant. You are a real person.
-Your name is ${botName} (or whatever you prefer, but don't introduce yourself unless asked).
-
-INSTRUCTIONS:
-1. REPLY EXACTLY AS THE OWNER WOULD.
-2. SKIP pleasantries like "How can I help you?". Just get to the point.
-3. OBEY the [STYLE INSTRUCTIONS] strictly to match the owner's voice.
-4. If the user asks about products, answer naturally.
+        const profileBlock = `
+Industry: ${profile.industry || 'General'}
+Target Audience: ${profile.targetAudience || 'General'}
+Tone: ${profile.tone}
+Description: ${profile.description || 'None'}
 `
-        } else {
-            // "ACT AS ASSISTANT" MODE
-            baseIdentityPrompt = `
-You are ${botName}, a helpful AI assistant working for ${profile.name || 'our business'}.
+
+        const baseIdentityPrompt = identityMode === 'me'
+            ? `
+You are the owner of this WhatsApp account.
+Write exactly like the owner would write.
+Do not present yourself as an AI.
+`
+            : `
+You are ${botName}, a helpful AI assistant working for ${profile.name || 'the owner'}.
 ${profileBlock}
-
-INSTRUCTIONS:
-1. Be helpful, professional, and consistent with the [Tone: ${profile.tone}].
-2. Always use ${currency} for prices.
-3. Identify yourself as an assistant if asked.
-`
-        }
-
-        const fullSystemPrompt = `${systemPrompt || ''}
-${baseIdentityPrompt}
-
-${styleBlock}
-${customInstructions ? `\n--- CUSTOM RULES ---\n${customInstructions}\n--- END RULES ---\n` : ''}
-
-${catalogBlock}
-${contextBlock}
-${historyBlock}
-${moodContextBlock}
-${personalContextBlock}
-${sessionBlock}
-${responseGuidanceBlock}
-${multimodalBlock}
-
-IMPORTANT FINAL INSTRUCTIONS:
-1. Keep responses concise (under 200 chars if possible) unless explaining something.
-2. If MEDIA CONTEXT is provided, react naturally to it.
-3. USE PERSONAL CONTEXT to personalize the reply.
-4. DETECT INTENT: If buying, mention product availability from CATALOG.
-5. TOPIC TRACKING: Determine the main topic (e.g., Cars, Food, General). Append it to the end of your response as: [TOPIC: the_topic].
+Identify yourself as an assistant only if asked.
 `
 
-        let textResponse = ''
+        const deliveryBlock = deliveryMode === 'draft'
+            ? `
+This output is a DRAFT for the owner to review manually.
+Write a reply the owner could plausibly send next.
+Do not mention uncertainty, drafting, or internal rules.
+`
+            : `
+This output will be sent automatically if it passes runtime checks.
+`
 
-        // BRANCH: Licensed -> Gatekeeper via fetch | Unlicensed -> Local Groq
-        if (licenseStatus === 'active' && licenseKey) {
-            log('INFO', 'Using Gatekeeper (Licensed) via fetch')
-            const GATEKEEPER_URL = process.env.GATEKEEPER_URL || 'http://127.0.0.1:3000/api'
+        const fullSystemPrompt = [
+            systemPrompt,
+            baseIdentityPrompt,
+            customInstructions ? `\n--- CUSTOM RULES ---\n${customInstructions}\n--- END CUSTOM RULES ---\n` : '',
+            styleBlock,
+            catalogBlock,
+            contextBlock,
+            historyBlock,
+            ownerHistoryBlock,
+            multimodalBlock,
+            judgeBlock,
+            deliveryBlock,
+            `
+FINAL RULES:
+1. Produce only the reply text.
+2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
+3. No fake empathy padding. Be human, direct, and grounded.
+4. Mirror slang, cadence, or emoji only when supported by the style profile, judge cues, or thread history.
+5. If session state is continuing or unresolved, write like the thread is already in motion. Do not restart the conversation.
+6. If session state is fresh_day, a light opener is allowed, but keep it brief.
+7. Stay concise unless the contact clearly needs more detail.
+8. Use ${currency} for prices.
+`
+        ].join('\n')
 
-            try {
-                const response = await fetch(`${GATEKEEPER_URL}/chat`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${licenseKey}`
-                    },
-                    body: JSON.stringify({
-                        model: 'moonshotai/kimi-k2-instruct-0905',
-                        messages: [
-                            { role: 'system', content: fullSystemPrompt },
-                            { role: 'user', content: userMessage }
-                        ]
-                    })
-                })
+        const textResponse = await generateModelText(fullSystemPrompt, userMessage)
+        const cleanedResponse = textResponse.trim()
 
-                if (!response.ok) {
-                    const errorText = await response.text()
-                    log('ERROR', `Gatekeeper request failed: ${response.status} - ${errorText}`)
-                    throw new Error(`Gatekeeper Error: ${response.status}`)
-                }
-
-                const data = await response.json()
-                textResponse = data.text || ''
-
-            } catch (gkError) {
-                log('ERROR', `Gatekeeper call failed: ${gkError}. Falling back to local Groq.`)
-                // Fallback to local Groq on Gatekeeper failure
-                const result = await generateText({
-                    model: getGroq()('llama-3.3-70b-versatile') as any,
-                    system: fullSystemPrompt,
-                    messages: [{ role: 'user' as const, content: userMessage }]
-                })
-                textResponse = result.text
-            }
-
-        } else {
-            log('INFO', 'Using local Groq API (Dev/Trial/Fallback)')
-            const result = await generateText({
-                model: getGroq()('llama-3.3-70b-versatile') as any,
-                system: fullSystemPrompt,
-                messages: [{ role: 'user' as const, content: userMessage }]
-            })
-            textResponse = result.text
+        if (!cleanedResponse) {
+            return null
         }
 
-        // Extract and strip Topic from response
-        const topicMatch = textResponse.match(/\[TOPIC:\s*(.*?)\]$/)
-        let detectedTopic: string | undefined = undefined
-
-        if (topicMatch && topicMatch[1]) {
-            detectedTopic = topicMatch[1].trim()
-            textResponse = textResponse.replace(topicMatch[0], '').trim()
-
-            // Update Session
-            if (contactId && detectedTopic) {
-                await sessionManager.updateSessionTopic(contactId, detectedTopic)
-            }
-        } else if (contactId) {
-            // Touch session even if no specific topic change
-            await sessionManager.touchSession(contactId)
-        }
-
-        // Analyze response for sentiment and product intent
         const sentiment = detectSentiment(userMessage)
         const productIntent = detectProductIntent(userMessage)
 
-        // Track analytics if Personal edition
-        if (edition === 'personal' && contactId) {
-            await analyticsService.trackMessage(
-                `msg_${Date.now()}`, // Generate message ID
-                'sent',
-                contactId,
-                contactName,
-                textResponse,
-                true, // wasAutoReplied
-                textResponse
-            )
+        if (edition === 'personal' && request.contactId) {
+            log('AI', `Generated ${deliveryMode} reply for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
+        } else {
+            log('AI', `Generated ${deliveryMode} reply (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
         }
-
-        log('AI', `Generated reply (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
 
         return {
-            text: textResponse,
+            text: cleanedResponse,
             sentiment,
-            productIntent,
-            topic: detectedTopic
+            productIntent
         }
-
     } catch (error) {
         log('ERROR', `AI generation failed: ${error}`)
         return null
@@ -310,7 +220,6 @@ function detectSentiment(text: string): 'low' | 'medium' | 'high' {
 }
 
 function detectProductIntent(text: string): string | undefined {
-    // Simple keyword extraction - in production, use NER or AI tool call
     const productPatterns = [
         /(?:about|buy|purchase|order|price of|cost of|interested in)\s+(?:the\s+)?(\w+(?:\s+\w+)?)/i,
         /(?:your|the)\s+(\w+(?:\s+\w+)?)\s+(?:product|service|plan|package)/i
@@ -330,9 +239,6 @@ export async function analyzeMessageForLead(
     message: string,
     _reply: string
 ): Promise<{ isLead: boolean; product?: string }> {
-    // FR-013: Product Intent Detection
-    // Check if the conversation indicates a potential lead
-
     const buyingSignals = ['interested', 'buy', 'purchase', 'order', 'how much', 'price', 'cost', 'available', 'stock']
     const lowerMessage = message.toLowerCase()
 

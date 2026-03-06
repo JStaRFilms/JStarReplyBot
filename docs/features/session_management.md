@@ -1,42 +1,72 @@
-# Session Management
+# Session Judge And Thread Lifecycle
 
 ## Overview
-Session Management maintains the context of a conversation over time, preventing "context amnesia." It tracks the active topic and handles session timeouts to ensure the bot knows when to continue a previous thread vs. start fresh.
+Conversation handling now runs through a session-aware judge before reply generation. The judge combines deterministic lifecycle rules with AI classification to decide whether a thread should auto-reply, create a draft, or pause.
 
 ## Architecture
-- **Service:** `src/main/services/session-manager.service.ts`
-- **Integration:** `src/main/ai-engine.ts`
-- **Storage:** Persisted in `db.json` (via `db.ts`)
+- **Judge:** `src/main/services/conversation-judge.service.ts`
+- **Lifecycle State:** `src/main/services/thread-lifecycle.service.ts`
+- **Persistence:** `src/main/db.ts`
+- **Reply Assembly:** `src/main/ai-engine.ts`
+- **Runtime Integration:** `src/main/whatsapp.ts`
 
-## Key Components
+## Persistent Thread State
+Each contact thread is stored in LowDB under `threadStates` with:
+- `status`: `active | paused | dead`
+- `pausedAt`
+- `deadAt`
+- `pauseReason`
+- `lastOwnerOutgoingAt`
+- `lastIncomingAt`
+- `lastAutoReplyAt`
+- `lastJudgeSummary`
+- rolling mood/session fields used by the judge
 
-### 1. Session State
-Each contact has an associated session state:
-- `currentTopic`: The active subject being discussed (e.g., "Pricing", "Technical Issue").
-- `lastInteractionTime`: Timestamp of the last message interchange.
+Paused and dead states survive app restarts because they are persisted, not inferred from in-memory timers.
 
-### 2. Topic Tracking
-- **Mechanism:** The AI Engine is instructed to append `[TOPIC: <topic_name>]` to its responses.
-- **Extraction:** `ai-engine.ts` strips this tag from the final reply and updates the session via `sessionManager.updateSessionTopic`.
+## Lifecycle Rules
+- `active`: normal automation is allowed.
+- `paused`: the bot must not auto-reply. Only an owner-sent follow-up in the same chat can reactivate it.
+- `dead`: the bot must never auto-reply again unless a future explicit reset feature is added.
+- `paused -> dead`: if a paused thread receives no owner follow-up for 10 days, it is promoted to `dead`.
 
-### 3. Timeout Logic
-- **Duration:** 30 Minutes.
-- **Behavior:** If a user replies after 30 minutes of inactivity, the `currentTopic` is cleared, treating it as a fresh start while preserving long-term memory.
-- **Method:** `sessionManager.getActiveSession` checks `Date.now() - lastInteractionTime`.
+## Judge Flow
+1. `whatsapp.ts` loads the persisted thread state for the contact.
+2. Incoming messages are embedded and recent memory is recalled.
+3. `conversation-judge.service.ts` applies hard lifecycle rules first:
+   - block `paused`
+   - block `dead`
+   - expire stale paused threads into `dead`
+4. If mood detection is enabled, the judge asks the LLM for:
+   - `primaryMood`
+   - `moodConfidence`
+   - `sessionState`
+   - continuity and tone guidance
+   - style cues and cliches to avoid
+   - whether to auto-reply, draft, or pause
+5. If the LLM fails or mood detection is disabled, heuristic fallback logic is used.
 
-## Data Flow
-1. **User Message:** Received by `WhatsAppClient`.
-2. **AI Processing:** `generateAIReply` calls `sessionManager.getActiveSession` to inject context.
-3. **Prompt Injection:**
-   ```typescript
-   // ai-engine.ts
-   if (session?.currentTopic) {
-       sessionBlock = `[ACTIVE TOPIC: ${session.currentTopic}] (Continue this thread)`
-   }
-   ```
-4. **Response Generation:** AI generates reply with `[TOPIC: ...]`.
-5. **State Update:** `ai-engine.ts` extracts topic and calls `sessionManager.updateSessionTopic`.
+## Draft + Pause Behavior
+- When the judge marks a thread as uncertain or unresolved, `whatsapp.ts` creates a draft and pauses the thread.
+- Draft metadata now stores:
+  - `handoverReason`
+  - `judgeSummary`
+  - `threadStatusAtCreation`
+- While paused, new incoming messages can still be logged and buffered, but they do not trigger automated replies.
 
-## Future Improvements
-- Multi-topic tracking (list vs single string).
-- Explicit "End Session" intent detection.
+## Owner Follow-Up Behavior
+- Manual owner messages call `threadLifecycleService.recordOwnerOutgoing`.
+- If the thread is paused, that owner follow-up reactivates it.
+- If the thread is already dead, the owner message is recorded but the thread remains blocked from automation.
+- Automated bot replies are suppressed from this owner-follow-up path so they do not accidentally revive paused threads.
+
+## Prompt Assembly
+`ai-engine.ts` now builds reply prompts from:
+- owner identity mode
+- recent thread history
+- style profile
+- owner reply history
+- structured judge output
+- persisted lifecycle state
+
+The prompt explicitly forbids canned assistant phrasing, fake empathy boilerplate, and ungrounded slang mirroring.

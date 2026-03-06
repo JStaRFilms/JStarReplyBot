@@ -77,8 +77,7 @@ zod.z.object({
   })).default([]),
   moodDetection: zod.z.object({
     enabled: zod.z.boolean().default(true),
-    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium"),
-    autoRespond: zod.z.boolean().default(false)
+    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium")
   }).default({}),
   personalAnalytics: zod.z.object({
     enabled: zod.z.boolean().default(true),

@@ -83,8 +83,7 @@ export const SettingsSchema = z.object({
 
     moodDetection: z.object({
         enabled: z.boolean().default(true),
-        sensitivity: z.enum(['low', 'medium', 'high']).default('medium'),
-        autoRespond: z.boolean().default(false)
+        sensitivity: z.enum(['low', 'medium', 'high']).default('medium')
     }).default({}),
 
     personalAnalytics: z.object({
@@ -200,6 +199,9 @@ export interface DraftMessage {
     proposedReply: string
     sentiment: 'low' | 'medium' | 'high'
     isHandover?: boolean
+    handoverReason?: string
+    judgeSummary?: string
+    threadStatusAtCreation?: ThreadStatus
     createdAt: number
 }
 
@@ -360,12 +362,41 @@ export interface QueueProcessedEvent {
     error?: string
 }
 
-// ============ Session State ============
-export interface SessionState {
+// ============ Conversation Judge ============
+export type ThreadStatus = 'active' | 'paused' | 'dead'
+
+export type ConversationSessionState = 'fresh_day' | 'continuing' | 'unresolved' | 'paused' | 'dead'
+
+export type MoodTrend = 'escalating' | 'de_escalating' | 'steady' | 'unknown'
+
+export interface ConversationJudgeResult {
+    primaryMood: string
+    moodConfidence: number
+    sessionState: ConversationSessionState
+    continuityReason: string
+    toneGuidance: string
+    styleCuesToMirror: string[]
+    clichesToAvoid: string[]
+    shouldAutoReply: boolean
+    shouldCreateDraft: boolean
+    shouldPauseThread: boolean
+    handoverReason?: string
+}
+
+export interface ThreadLifecycleState {
     contactId: string
-    currentTopic?: string
-    lastInteractionTime: number
-    metadata: Record<string, any>
+    status: ThreadStatus
+    pausedAt?: number
+    deadAt?: number
+    pauseReason?: string
+    lastOwnerOutgoingAt?: number
+    lastIncomingAt?: number
+    lastAutoReplyAt?: number
+    lastJudgeSummary?: string
+    rollingPrimaryMood?: string
+    rollingMoodConfidence?: number
+    rollingMoodTrend?: MoodTrend
+    lastSessionState?: ConversationSessionState
 }
 
 // ============ IPC Payloads ============

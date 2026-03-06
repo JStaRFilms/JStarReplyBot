@@ -98,8 +98,7 @@ const defaultSettings: Settings = {
     contactCategories: [],
     moodDetection: {
         enabled: true,
-        sensitivity: 'medium',
-        autoRespond: false
+        sensitivity: 'medium'
     },
     personalAnalytics: {
         enabled: true,

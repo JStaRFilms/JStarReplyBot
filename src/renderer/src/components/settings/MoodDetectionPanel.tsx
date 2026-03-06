@@ -5,18 +5,15 @@ interface MoodDetectionPanelProps {
     moodDetection: {
         enabled: boolean
         sensitivity: 'low' | 'medium' | 'high'
-        autoRespond: boolean
     }
     onToggleEnabled: (enabled: boolean) => void
     onSetSensitivity: (sensitivity: 'low' | 'medium' | 'high') => void
-    onToggleAutoRespond: (autoRespond: boolean) => void
 }
 
 export function MoodDetectionPanel({
     moodDetection,
     onToggleEnabled,
-    onSetSensitivity,
-    onToggleAutoRespond
+    onSetSensitivity
 }: MoodDetectionPanelProps) {
     const [isExpanded, setIsExpanded] = useState(false)
 
@@ -84,24 +81,6 @@ export function MoodDetectionPanel({
                         </div>
                     </div>
 
-                    {/* Auto-Respond Toggle */}
-                    <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-surface-800 rounded-lg">
-                        <div>
-                            <h4 className="font-medium text-slate-900 dark:text-white">Auto-Respond to Mood</h4>
-                            <p className="text-sm text-slate-600 dark:text-slate-400">
-                                Automatically adjust responses based on detected mood
-                            </p>
-                        </div>
-                        <button
-                            onClick={() => onToggleAutoRespond(!moodDetection.autoRespond)}
-                            className={`relative inline-flex items-center w-12 h-6 rounded-full transition-colors ${moodDetection.autoRespond ? 'bg-brand-500' : 'bg-slate-300 dark:bg-surface-800'}`}
-                        >
-                            <span
-                                className={`inline-block w-4 h-4 transform bg-white rounded-full transition-transform ${moodDetection.autoRespond ? 'translate-x-7' : 'translate-x-1'}`}
-                            />
-                        </button>
-                    </div>
-
                     {/* Details */}
                     {isExpanded && (
                         <div className="space-y-4 p-4 bg-slate-50 dark:bg-surface-800 rounded-lg">
@@ -120,8 +99,8 @@ export function MoodDetectionPanel({
                                     subtle emotional undertones. More prone to false positives.
                                 </p>
                                 <p>
-                                    <strong>Auto-Respond:</strong> When enabled, the AI will automatically
-                                    adjust its tone and response style based on the detected mood.
+                                    Sensitivity affects how aggressively the judge treats subtle mood shifts,
+                                    unresolved follow-ups, and pause recommendations before reply generation.
                                 </p>
                             </div>
 

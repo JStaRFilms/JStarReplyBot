@@ -9,8 +9,10 @@ import { generateAIReply } from './ai-engine'
 import { analyzeMedia } from './services/multimodal.service'
 import { SmartQueueService } from './services/queue.service'
 import { embedMessage, recallMemory, getRecentHistory } from './services/conversation-memory.service'
+import { conversationJudgeService } from './services/conversation-judge.service'
 import { ownerInterceptService } from './services/owner-intercept.service'
 import { styleProfileService } from './services/style-profile.service'
+import { threadLifecycleService } from './services/thread-lifecycle.service'
 import { ContactManagementService } from './services/contact-management.service'
 import { analyticsService } from './services/analytics.service'
 import { FEATURE_DEFAULTS } from '../shared/config/features'
@@ -32,6 +34,7 @@ export class WhatsAppClient {
     private seenMessageOrder: string[] = []
     private queueService: SmartQueueService
     private contactManagementService: ContactManagementService
+    private automatedOutgoingGuards = new Map<string, { count: number; expiresAt: number }>()
 
     constructor() {
         this.contactManagementService = ContactManagementService.getInstance()
@@ -161,13 +164,21 @@ export class WhatsAppClient {
      */
     private async handleOwnerMessage(msg: Message): Promise<void> {
         try {
+            const chatId = msg.to
+            if (this.consumeAutomatedOutgoingGuard(chatId)) {
+                log('DEBUG', `[OwnerIntercept] Ignoring automated outgoing message for ${chatId}`)
+                return
+            }
+
+            const contactId = this.normalizeContactId(chatId)
+            const ownerTimestamp = typeof msg.timestamp === 'number' ? msg.timestamp * 1000 : Date.now()
+
+            await threadLifecycleService.recordOwnerOutgoing(contactId, ownerTimestamp)
+
             const settings = await getSettings()
             const features = FEATURE_DEFAULTS[settings.edition || 'personal']
             if (!features.ownerInterception) return
             if (settings.ownerIntercept?.enabled === false) return
-
-            // msg.to is the recipient (customer) for outgoing messages
-            const chatId = msg.to
 
             log('INFO', `[OwnerIntercept] Owner sent message to ${chatId}: "${msg.body.substring(0, 30)}..."`)
 
@@ -443,6 +454,10 @@ export class WhatsAppClient {
             // Combine multimodal contexts
             // @ts-ignore
             const combinedMultimodal = messages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
+            const batchTimestamp = typeof lastMsg.timestamp === 'number' ? lastMsg.timestamp * 1000 : Date.now()
+            const existingThreadState = await threadLifecycleService.getState(contactNumber)
+
+            await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp)
 
             log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${combinedQuery.substring(0, 50)}..."`)
 
@@ -457,6 +472,7 @@ export class WhatsAppClient {
 
             // ========== CONVERSATION MEMORY: Semantic + Recent Recall ==========
             let history: { role: 'user' | 'model'; content: string }[] = []
+            const ownerReplyHistory: string[] = []
             try {
                 if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
                     // Use semantic memory for relevant context
@@ -471,11 +487,15 @@ export class WhatsAppClient {
                     for (const mem of semanticMemories) {
                         if (!seenTexts.has(mem.text)) {
                             seenTexts.add(mem.text)
-                            const role = mem.role === 'assistant' ? 'model' : 'user'
                             const content = mem.mediaContext
                                 ? `${mem.text}\n[Media: ${mem.mediaContext}]`
                                 : mem.text
-                            mergedHistory.push({ role, content })
+                            if (mem.role === 'owner') {
+                                ownerReplyHistory.push(content)
+                            } else {
+                                const role = mem.role === 'assistant' ? 'model' : 'user'
+                                mergedHistory.push({ role, content })
+                            }
                         }
                     }
 
@@ -483,11 +503,15 @@ export class WhatsAppClient {
                     for (const mem of recentMemories) {
                         if (!seenTexts.has(mem.text)) {
                             seenTexts.add(mem.text)
-                            const role = mem.role === 'assistant' ? 'model' : 'user'
                             const content = mem.mediaContext
                                 ? `${mem.text}\n[Media: ${mem.mediaContext}]`
                                 : mem.text
-                            mergedHistory.push({ role, content })
+                            if (mem.role === 'owner') {
+                                ownerReplyHistory.push(content)
+                            } else {
+                                const role = mem.role === 'assistant' ? 'model' : 'user'
+                                mergedHistory.push({ role, content })
+                            }
                         }
                     }
 
@@ -513,45 +537,12 @@ export class WhatsAppClient {
                 log('WARN', `Failed to fetch history: ${histError}`)
             }
 
-            // ========== OWNER INTERCEPTION: Collaborative Mode ==========
-            let collaborativePrompt = ''
-            let isCollaborativeMode = false
             const ownerContext = ownerInterceptService.getOwnerContext(contactNumber + '@c.us')
-
             if (ownerContext && settings.ownerIntercept?.enabled !== false) {
-                isCollaborativeMode = true
-                log('INFO', `[OwnerIntercept] Collaborative mode active - owner said: "${ownerContext.ownerMessage.substring(0, 50)}..."${ownerContext.ownerMediaContext ? ' [with media]' : ''}`)
-
-                // Add owner's message to history as a "model" message (since we are the model)
-                // Include media context if present
                 const ownerFullMessage = ownerContext.ownerMediaContext
-                    ? `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}\n${ownerContext.ownerMediaContext}`
-                    : `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}`
-                history.push({
-                    role: 'model',
-                    content: ownerFullMessage
-                })
-
-                // Modify the system prompt to handle collaborative mode
-                const mediaNote = ownerContext.ownerMediaContext
-                    ? `\nThe owner also sent media: ${ownerContext.ownerMediaContext}`
-                    : ''
-                collaborativePrompt = `
-
-=== COLLABORATIVE MODE ACTIVE ===
-The business owner has just replied to this customer with: "${ownerContext.ownerMessage}"${mediaNote}
-
-Your job is to decide:
-1. If the owner's reply FULLY addresses the customer's question(s), respond ONLY with: [NO_REPLY_NEEDED]
-2. If you can add VALUE (e.g., answer an unanswered question, provide pricing, clarify something), write a brief follow-up message.
-3. If writing a follow-up, start with [REPLY_MODE: PLAIN] or [REPLY_MODE: QUOTE] to indicate whether to send as a plain message or quote a specific customer message.
-
-DO NOT repeat what the owner said. DO NOT be redundant. Be brief and additive.
-If in doubt, choose [NO_REPLY_NEEDED].
-=================================
-
-`
-
+                    ? `${ownerContext.ownerMessage}\n${ownerContext.ownerMediaContext}`
+                    : ownerContext.ownerMessage
+                ownerReplyHistory.unshift(ownerFullMessage)
             }
 
 
@@ -563,74 +554,79 @@ If in doubt, choose [NO_REPLY_NEEDED].
                 styleContext = await styleProfileService.getStyleForChat(contactNumber) // Use number as ID for now
             }
 
-            // Generate AI reply using the COMBINED query
-            let reply
-            try {
-                const effectivePrompt = collaborativePrompt + settings.systemPrompt
-                reply = await generateAIReply(
-                    combinedQuery,
-                    effectivePrompt,
-                    history,
-                    combinedMultimodal,
-                    styleContext,
-                    contactNumber, // contactId
-                    contactName    // contactName
-                )
-            } catch (aiError) {
-                const errorStr = String(aiError)
-                log('ERROR', `AI Gen Failed: ${errorStr}`)
-                return { status: 'failed', error: errorStr.includes('402') ? 'License Expired' : 'AI Service Error' }
-            }
+            const judgeResult = await conversationJudgeService.judge({
+                currentIncomingBatch: combinedQuery,
+                recentThreadHistory: history,
+                ownerReplyHistory,
+                rollingState: existingThreadState,
+                styleProfile: styleContext,
+                settings
+            })
 
-            // Clear owner context after processing (whether we reply or not)
-            if (isCollaborativeMode) {
+            await threadLifecycleService.updateJudgeSnapshot(contactNumber, judgeResult)
+
+            if (ownerContext) {
                 ownerInterceptService.clearChat(contactNumber + '@c.us')
             }
+
+            if (judgeResult.sessionState === 'dead') {
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Dead thread blocked automation' }
+            }
+
+            if (judgeResult.sessionState === 'paused') {
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Paused thread blocked automation' }
+            }
+
+            const shouldPauseThread = judgeResult.shouldPauseThread
+            const shouldCreateDraft = judgeResult.shouldCreateDraft || settings.draftMode
+
+            if (!judgeResult.shouldAutoReply && !shouldCreateDraft) {
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Judge blocked auto-reply' }
+            }
+
+            // Generate AI reply using the COMBINED query
+            const reply = await generateAIReply({
+                userMessage: combinedQuery,
+                systemPrompt: settings.systemPrompt,
+                history,
+                multimodalContext: combinedMultimodal,
+                styleContext,
+                contactId: contactNumber,
+                contactName,
+                judgeResult,
+                threadState: existingThreadState,
+                ownerReplyHistory,
+                deliveryMode: shouldCreateDraft ? 'draft' : 'auto_reply'
+            })
 
             if (!reply) {
                 log('WARN', 'No reply generated by AI (Empty response)')
                 return { status: 'skipped', error: 'Empty AI Response' }
             }
 
-            // ========== OWNER INTERCEPTION: Check for NO_REPLY_NEEDED ==========
-            if (reply.text.includes('[NO_REPLY_NEEDED]')) {
-                log('INFO', `[OwnerIntercept] AI decided owner's reply was sufficient - staying silent`)
-                return { status: 'skipped', error: 'Owner handled it' }
+            if (shouldPauseThread) {
+                await threadLifecycleService.pauseThread(
+                    contactNumber,
+                    judgeResult.handoverReason || judgeResult.continuityReason,
+                    judgeResult
+                )
             }
 
-            // Parse reply mode if present
-            let replyMode: 'plain' | 'quote' = 'plain'
-            if (reply.text.includes('[REPLY_MODE: QUOTE]')) {
-                replyMode = 'quote'
-                reply.text = reply.text.replace('[REPLY_MODE: QUOTE]', '').trim()
-            } else if (reply.text.includes('[REPLY_MODE: PLAIN]')) {
-                reply.text = reply.text.replace('[REPLY_MODE: PLAIN]', '').trim()
-            }
-
-            // Check for human handover keywords
-            const handoverRequested = settings.humanHandoverEnabled && messages.some(m =>
-                this.detectHandoverRequest(m.body)
-            )
-
-            if (handoverRequested) {
-                log('INFO', `Human handover requested by ${contactName} - Force creating draft`)
-            }
-
-            // Decide: Draft or Auto-Send?
-            // FORCE DRAFT if:
-            // 1. Settings.draftMode is ON
-            // 2. Handover is requested (Safety first)
-            if (settings.draftMode || handoverRequested) {
+            if (shouldCreateDraft) {
+                const postJudgeState = await threadLifecycleService.getState(contactNumber)
                 const draft: DraftMessage = {
                     id: `draft_${Date.now()}`,
                     chatId: chat.id._serialized,
                     contactName,
                     contactNumber,
-                    originalMessageId: lastMsg.id._serialized, // Link to newest message
-                    query: combinedQuery, // Store the FULL aggregated query
+                    originalMessageId: lastMsg.id._serialized,
+                    query: combinedQuery,
                     proposedReply: reply.text,
                     sentiment: reply.sentiment,
-                    isHandover: handoverRequested || false,
+                    isHandover: shouldPauseThread || false,
+                    handoverReason: judgeResult.handoverReason,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: postJudgeState.status,
                     createdAt: Date.now()
                 }
 
@@ -647,8 +643,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
 
             // Auto mode: send with safe mode delays
             try {
-                // Pass replyMode and collaborative flag to control quote behavior
-                const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, isCollaborativeMode ? replyMode : 'quote')
+                const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, 'quote')
 
                 // If send was aborted (owner intercepted), skip embed and broadcast
                 if (!wasSent) {
@@ -675,6 +670,8 @@ If in doubt, choose [NO_REPLY_NEEDED].
                         log('WARN', `Failed to embed bot reply: ${embedError}`)
                     }
                 }
+
+                await threadLifecycleService.recordAutoReply(contactNumber, judgeResult)
 
                 return { status: 'sent', reply: reply.text }
 
@@ -731,10 +728,37 @@ If in doubt, choose [NO_REPLY_NEEDED].
         return true
     }
 
-    private detectHandoverRequest(text: string): boolean {
-        const keywords = ['human', 'speak to a person', 'real person', 'agent', 'support', 'help me', 'customer service']
-        const lowerText = text.toLowerCase()
-        return keywords.some(kw => lowerText.includes(kw))
+    private normalizeContactId(chatId: string): string {
+        return chatId.replace('@c.us', '')
+    }
+
+    private markAutomatedOutgoing(chatId: string): void {
+        const existing = this.automatedOutgoingGuards.get(chatId)
+        this.automatedOutgoingGuards.set(chatId, {
+            count: (existing?.count || 0) + 1,
+            expiresAt: Date.now() + 5000
+        })
+    }
+
+    private consumeAutomatedOutgoingGuard(chatId: string): boolean {
+        const existing = this.automatedOutgoingGuards.get(chatId)
+        if (!existing) return false
+
+        if (existing.expiresAt < Date.now()) {
+            this.automatedOutgoingGuards.delete(chatId)
+            return false
+        }
+
+        if (existing.count <= 1) {
+            this.automatedOutgoingGuards.delete(chatId)
+        } else {
+            this.automatedOutgoingGuards.set(chatId, {
+                count: existing.count - 1,
+                expiresAt: existing.expiresAt
+            })
+        }
+
+        return true
     }
 
     private async sendReplyWithSafeMode(msg: Message, text: string, settings: Settings, replyMode: 'quote' | 'plain' = 'quote'): Promise<boolean> {
@@ -775,8 +799,10 @@ If in doubt, choose [NO_REPLY_NEEDED].
             let sentMsg: Message;
             // Send with quote (FR-016) - only quote if replyMode is 'quote' AND it's the first message
             if (i === 0 && replyMode === 'quote') {
+                this.markAutomatedOutgoing(chatId)
                 sentMsg = await msg.reply(messageText)
             } else {
+                this.markAutomatedOutgoing(chatId)
                 sentMsg = await chat.sendMessage(messageText)
             }
 
@@ -904,6 +930,12 @@ If in doubt, choose [NO_REPLY_NEEDED].
         if (!draft || !this.client) return false
 
         try {
+            const threadState = await threadLifecycleService.getState(draft.contactNumber)
+            if (threadState.status === 'dead') {
+                log('WARN', `Draft ${draftId} belongs to dead thread ${draft.contactNumber}; blocking send`)
+                return false
+            }
+
             const text = editedText || draft.proposedReply
 
             // Note: whatsapp-web.js doesn't provide a reliable way to verify if original message
@@ -919,12 +951,13 @@ If in doubt, choose [NO_REPLY_NEEDED].
             }
 
             await chat.sendMessage(text)
+            await threadLifecycleService.recordOwnerOutgoing(draft.contactNumber, Date.now())
 
             // ========== CONVERSATION MEMORY: Embed Draft Reply ==========
             try {
                 const settings = await getSettings()
                 if (settings.conversationMemory?.enabled !== false) {
-                    await embedMessage(draft.contactNumber, 'assistant', text)
+                    await embedMessage(draft.contactNumber, 'owner', text)
                 }
             } catch (embedError) {
                 log('WARN', `Failed to embed draft reply: ${embedError}`)

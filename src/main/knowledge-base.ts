@@ -2,37 +2,16 @@ import { app } from 'electron'
 import { join } from 'path'
 import { readFile } from 'fs/promises'
 import { existsSync } from 'fs'
-import { GoogleGenerativeAI } from '@google/generative-ai'
 import { log } from './logger'
 import { addDocument, removeDocument, getDocuments } from './db'
+import { embedWithGemini } from './services/gemini-embedding.service'
 import type { KnowledgeDocument, CatalogItem } from '../shared/types'
-
-// Configuration constants
-const DEFAULT_EMBEDDING_MODEL = 'text-embedding-004'
 
 // LanceDB will be dynamically imported (ESM module)
 let lancedb: typeof import('@lancedb/lancedb') | null = null
 let db: Awaited<ReturnType<typeof import('@lancedb/lancedb')['connect']>> | null = null
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let table: any = null
-
-// Lazy-initialized after dotenv loads
-let genAI: GoogleGenerativeAI | null = null
-
-function getGenAI(): GoogleGenerativeAI {
-    if (!genAI) {
-        const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || ''
-        if (!apiKey) {
-            const error = 'Gemini API key is required. Set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY in .env.local'
-            log('ERROR', error)
-            throw new Error(error)
-        }
-        // Log without exposing the key
-        log('INFO', 'Gemini API key loaded successfully')
-        genAI = new GoogleGenerativeAI(apiKey)
-    }
-    return genAI
-}
 
 interface VectorRecord {
     id: string
@@ -102,10 +81,12 @@ async function getEmbedding(text: string): Promise<number[]> {
     }
 
     // 2. Fallback to Local Gemini Key
-    const embeddingModel = process.env.GEMINI_EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL
-    const model = getGenAI().getGenerativeModel({ model: embeddingModel })
-    const result = await model.embedContent(text)
-    return result.embedding.values
+    try {
+        return await embedWithGemini(text)
+    } catch (error) {
+        log('ERROR', `Local Gemini embed error: ${error}`)
+        return []
+    }
 }
 
 function chunkText(text: string, chunkSize = 500, overlap = 50): string[] {

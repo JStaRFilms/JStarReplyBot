@@ -2,7 +2,15 @@ import { app } from 'electron'
 import { join } from 'path'
 import { Low } from 'lowdb'
 import { JSONFile } from 'lowdb/node'
-import type { Settings, Stats, KnowledgeDocument, DraftMessage, CatalogItem, StyleProfile, SessionState } from '../shared/types'
+import type {
+    Settings,
+    Stats,
+    KnowledgeDocument,
+    DraftMessage,
+    CatalogItem,
+    StyleProfile,
+    ThreadLifecycleState
+} from '../shared/types'
 import { SettingsSchema } from '../shared/types'
 import { generateSeedData } from './seed-data'
 
@@ -13,7 +21,7 @@ interface DatabaseSchema {
     catalog: CatalogItem[]
     drafts: DraftMessage[]
     messageContexts: Record<string, string> // messageId -> description
-    sessions: Record<string, SessionState> // contactId -> SessionState
+    threadStates: Record<string, ThreadLifecycleState> // contactId -> ThreadLifecycleState
     styleProfile: StyleProfile
 }
 
@@ -32,7 +40,7 @@ const defaultData: DatabaseSchema = {
     catalog: [],
     drafts: [],
     messageContexts: {},
-    sessions: {},
+    threadStates: {},
     styleProfile: {
         global: {
             vocabulary: [],
@@ -59,29 +67,61 @@ export async function initDatabase(): Promise<void> {
 
     await db.read()
 
+    const rawData = (db.data || defaultData) as DatabaseSchema & {
+        sessions?: Record<string, { contactId: string; lastInteractionTime: number; currentTopic?: string }>
+    }
+
+    const migratedThreadStates = {
+        ...Object.fromEntries(
+            Object.entries(rawData.sessions || {}).map(([contactId, session]) => ([
+                contactId,
+                {
+                    contactId,
+                    status: 'active' as const,
+                    lastIncomingAt: session.lastInteractionTime,
+                    lastJudgeSummary: session.currentTopic
+                        ? `Migrated legacy topic: ${session.currentTopic}`
+                        : 'Migrated from legacy session state',
+                    rollingMoodTrend: 'unknown' as const,
+                    lastSessionState: 'continuing' as const
+                }
+            ]))
+        ),
+        ...(rawData.threadStates || {})
+    }
+
     // Ensure defaults exist (Deep merge for settings and stats)
     db.data = {
         ...defaultData,
-        ...db.data,
-        sessions: {
-            ...defaultData.sessions,
-            ...(db.data?.sessions || {})
-        },
-        settings: {
-            ...defaultData.settings,
-            ...(db.data?.settings || {}),
-            identity: { // Ensure identity exists during migration
+        ...rawData,
+        threadStates: migratedThreadStates,
+        settings: SettingsSchema.parse({
+            ...(rawData.settings || {}),
+            moodDetection: {
+                ...defaultData.settings.moodDetection,
+                ...(rawData.settings?.moodDetection || {})
+            },
+            identity: {
                 ...defaultData.settings.identity,
-                ...(db.data?.settings?.identity || {})
+                ...(rawData.settings?.identity || {})
             }
-        },
+        }),
         stats: {
             ...defaultData.stats,
-            ...(db.data?.stats || {})
+            ...(rawData.stats || {})
         },
         styleProfile: {
             ...defaultData.styleProfile,
-            ...(db.data?.styleProfile || {})
+            ...(rawData.styleProfile || {}),
+            global: {
+                ...defaultData.styleProfile.global,
+                ...(rawData.styleProfile?.global || {}),
+                patterns: {
+                    ...defaultData.styleProfile.global.patterns,
+                    ...(rawData.styleProfile?.global?.patterns || {})
+                }
+            },
+            perChat: rawData.styleProfile?.perChat || {}
         }
     }
     await db.write()
@@ -331,27 +371,31 @@ export async function saveStyleProfile(profile: Partial<StyleProfile>): Promise<
 }
 
 
-// ============ Session State ============
-export async function getSession(contactId: string): Promise<SessionState | null> {
+// ============ Thread Lifecycle ============
+export async function getThreadState(contactId: string): Promise<ThreadLifecycleState | null> {
     const db = getDb()
     await db.read()
-    return db.data.sessions?.[contactId] || null
+    return db.data.threadStates?.[contactId] || null
 }
 
-export async function updateSession(contactId: string, updates: Partial<SessionState>): Promise<SessionState> {
+export async function updateThreadState(
+    contactId: string,
+    updates: Partial<ThreadLifecycleState>
+): Promise<ThreadLifecycleState> {
     const db = getDb()
     await db.read()
 
-    if (!db.data.sessions) db.data.sessions = {}
+    if (!db.data.threadStates) db.data.threadStates = {}
 
-    const existing = db.data.sessions[contactId] || {
+    const existing = db.data.threadStates[contactId] || {
         contactId,
-        lastInteractionTime: 0,
-        metadata: {}
+        status: 'active',
+        rollingMoodTrend: 'unknown',
+        lastSessionState: 'fresh_day'
     }
 
-    const updated = { ...existing, ...updates, contactId } // Ensure contactId stays
-    db.data.sessions[contactId] = updated
+    const updated = { ...existing, ...updates, contactId }
+    db.data.threadStates[contactId] = updated
 
     await db.write()
     return updated
