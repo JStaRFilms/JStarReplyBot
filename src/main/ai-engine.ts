@@ -195,6 +195,10 @@ SHORT ACKNOWLEDGEMENT REWRITE:
 - No advice.
 - No new topic.
 - No quotation marks.
+- Examples:
+  - Incoming: "lol fr" -> Reply: "fr 😂"
+  - Incoming: "that's wild" -> Reply: "no cap"
+  - Incoming: "haha okay" -> Reply: "bet 😂"
 `
     ].join('\n')
 
@@ -305,18 +309,6 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
             ? `\n--- KNOWLEDGE ---\n${context.join('\n\n')}\n--- END KNOWLEDGE ---\n`
             : ''
 
-        const historyLines: string[] = []
-        for (const item of history) {
-            if (item.role === 'user') {
-                historyLines.push(`[Previous contact message]: ${item.content}`)
-            } else {
-                historyLines.push(`[Previous owner reply]: ${item.content}`)
-            }
-        }
-        const historyBlock = historyLines.length > 0
-            ? `\n--- CONVERSATION THREAD ---\n${historyLines.join('\n')}\n--- END CONVERSATION THREAD ---\n`
-            : ''
-
         const memoryHintsBlock = memoryHints.length > 0
             ? `\n--- RELEVANT EARLIER CONTEXT ---\n${memoryHints.map(hint => `- ${hint}`).join('\n')}\nUse this only as background context when helpful. Do not quote it or continue it as if it were the latest turn.\n--- END RELEVANT EARLIER CONTEXT ---\n`
             : ''
@@ -397,24 +389,33 @@ CONVERSATIONAL MODE:
 - Match the owner's tone and brevity, not the exact wording of any earlier reply.
 - Add a fresh reaction or take. Do not just agree, echo, or continue an unfinished earlier line.
 - Focus on the latest incoming message, then keep the thread moving naturally.
-- No questions unless the conversation naturally calls for one.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
 - No assistant-speak. No motivational quotes. No over-explaining.
+`
+        } else {
+            situationalGuidanceBlock = `
+FULL REPLY MODE:
+- This message needs a substantive reply.
+- Answer the contact's topic directly and clearly.
+- Match the contact's message length proportionally.
+- Use 1 to 3 sentences unless the topic genuinely requires more.
+- If product catalog or knowledge context matches, use it. Otherwise rely on conversation context.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
 `
         }
 
         const fullSystemPrompt = [
-            systemPrompt,
             baseIdentityPrompt,
             customInstructions ? `\n--- CUSTOM RULES ---\n${customInstructions}\n--- END CUSTOM RULES ---\n` : '',
+            systemPrompt,
             styleBlock,
+            judgeBlock,
+            deliveryBlock,
             catalogBlock,
             contextBlock,
             memoryHintsBlock,
-            historyBlock,
             ownerHistoryBlock,
             multimodalBlock,
-            judgeBlock,
-            deliveryBlock,
             situationalGuidanceBlock,
             `
 FINAL RULES:
@@ -427,7 +428,7 @@ FINAL RULES:
 7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
 9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
-10. Do NOT end with a question unless the contact explicitly needs help with something.
+10. Do NOT end with a question unless the contact asked a question or explicitly requested help.
 11. Never continue an older owner message as if it were the next line in the thread.
 `
         ].join('\n')

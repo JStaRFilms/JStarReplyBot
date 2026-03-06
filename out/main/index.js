@@ -3851,6 +3851,10 @@ SHORT ACKNOWLEDGEMENT REWRITE:
 - No advice.
 - No new topic.
 - No quotation marks.
+- Examples:
+  - Incoming: "lol fr" -> Reply: "fr 😂"
+  - Incoming: "that's wild" -> Reply: "no cap"
+  - Incoming: "haha okay" -> Reply: "bet 😂"
 `
   ].join("\n");
   const rewriteUserPrompt = [
@@ -3947,19 +3951,6 @@ ${catalog.map((c) => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.
 ${context.join("\n\n")}
 --- END KNOWLEDGE ---
 ` : "";
-    const historyLines = [];
-    for (const item of history) {
-      if (item.role === "user") {
-        historyLines.push(`[Previous contact message]: ${item.content}`);
-      } else {
-        historyLines.push(`[Previous owner reply]: ${item.content}`);
-      }
-    }
-    const historyBlock = historyLines.length > 0 ? `
---- CONVERSATION THREAD ---
-${historyLines.join("\n")}
---- END CONVERSATION THREAD ---
-` : "";
     const memoryHintsBlock = memoryHints.length > 0 ? `
 --- RELEVANT EARLIER CONTEXT ---
 ${memoryHints.map((hint) => `- ${hint}`).join("\n")}
@@ -4033,27 +4024,36 @@ CONVERSATIONAL MODE:
 - Match the owner's tone and brevity, not the exact wording of any earlier reply.
 - Add a fresh reaction or take. Do not just agree, echo, or continue an unfinished earlier line.
 - Focus on the latest incoming message, then keep the thread moving naturally.
-- No questions unless the conversation naturally calls for one.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
 - No assistant-speak. No motivational quotes. No over-explaining.
+`;
+    } else {
+      situationalGuidanceBlock = `
+FULL REPLY MODE:
+- This message needs a substantive reply.
+- Answer the contact's topic directly and clearly.
+- Match the contact's message length proportionally.
+- Use 1 to 3 sentences unless the topic genuinely requires more.
+- If product catalog or knowledge context matches, use it. Otherwise rely on conversation context.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
 `;
     }
     const fullSystemPrompt = [
-      systemPrompt,
       baseIdentityPrompt,
       customInstructions ? `
 --- CUSTOM RULES ---
 ${customInstructions}
 --- END CUSTOM RULES ---
 ` : "",
+      systemPrompt,
       styleBlock,
+      judgeBlock,
+      deliveryBlock,
       catalogBlock,
       contextBlock,
       memoryHintsBlock,
-      historyBlock,
       ownerHistoryBlock,
       multimodalBlock,
-      judgeBlock,
-      deliveryBlock,
       situationalGuidanceBlock,
       `
 FINAL RULES:
@@ -4066,7 +4066,7 @@ FINAL RULES:
 7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
 9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
-10. Do NOT end with a question unless the contact explicitly needs help with something.
+10. Do NOT end with a question unless the contact asked a question or explicitly requested help.
 11. Never continue an older owner message as if it were the next line in the thread.
 `
     ].join("\n");
