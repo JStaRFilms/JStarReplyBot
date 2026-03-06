@@ -4,7 +4,7 @@ import { app } from 'electron'
 import { join } from 'path'
 import * as qrcode from 'qrcode'
 import { log } from './logger'
-import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, getMessageContext } from './db'
+import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, getMessageContext, saveMessageContext } from './db'
 import { generateAIReply } from './ai-engine'
 import { analyzeMedia, createMultimodalAttachment, type MultimodalAttachment } from './services/multimodal.service'
 import { SmartQueueService } from './services/queue.service'
@@ -456,6 +456,7 @@ export class WhatsAppClient {
             const bufferedMessages = messages as BufferedMessage[]
             const combinedMultimodal = bufferedMessages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
             const combinedAttachments = bufferedMessages.flatMap(m => m._multimodalAttachments || [])
+            const hasMultimodalAttachments = combinedAttachments.length > 0
             const judgeInput = combinedMultimodal
                 ? (combinedQuery ? `${combinedQuery}\n${combinedMultimodal}` : combinedMultimodal)
                 : effectiveQuery
@@ -467,7 +468,7 @@ export class WhatsAppClient {
             log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`)
 
             // ========== CONVERSATION MEMORY: Embed User Message ==========
-            if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+            if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
                 try {
                     await embedMessage(contactNumber, 'user', effectiveQuery, combinedMultimodal || undefined)
                 } catch (embedError) {
@@ -659,6 +660,30 @@ export class WhatsAppClient {
                     threadStatusAtCreation: existingThreadState.status
                 })
                 return { status: 'skipped', error: 'Empty AI Response' }
+            }
+
+            const mediaMemoryToPersist = reply.mediaMemory?.trim() || (
+                hasMultimodalAttachments
+                    ? combinedAttachments.length === 1
+                        ? 'person sent a media attachment.'
+                        : 'person sent multiple media attachments.'
+                    : ''
+            )
+
+            if (mediaMemoryToPersist) {
+                try {
+                    if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+                        await embedMessage(contactNumber, 'user', effectiveQuery, mediaMemoryToPersist)
+                    }
+
+                    await Promise.all(
+                        bufferedMessages
+                            .filter(message => (message._multimodalAttachments || []).length > 0)
+                            .map(message => saveMessageContext(message.id._serialized, mediaMemoryToPersist))
+                    )
+                } catch (memoryError) {
+                    log('WARN', `Failed to persist multimodal memory: ${memoryError}`)
+                }
             }
 
             if (shouldPauseThread) {

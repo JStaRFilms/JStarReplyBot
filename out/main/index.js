@@ -806,6 +806,13 @@ async function seedDatabase() {
   };
   await db2.write();
 }
+async function saveMessageContext(messageId, description) {
+  const db2 = getDb();
+  await db2.read();
+  if (!db2.data.messageContexts) db2.data.messageContexts = {};
+  db2.data.messageContexts[messageId] = description;
+  await db2.write();
+}
 async function getMessageContext(messageId) {
   const db2 = getDb();
   await db2.read();
@@ -862,6 +869,7 @@ const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty
   initDatabase,
   removeDocument,
   removeDraft,
+  saveMessageContext,
   saveSettings,
   saveStats,
   saveStyleProfile,
@@ -3496,6 +3504,10 @@ let google = null;
 const DEFAULT_TEXT_MODEL = "moonshotai/kimi-k2-instruct-0905";
 const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
 const DEFAULT_GEMINI_MULTIMODAL_MODEL = "gemini-2.5-flash-lite";
+const multimodalReplySchema = zod.z.object({
+  reply: zod.z.string(),
+  memoryRecord: zod.z.string().optional().default("")
+});
 function getGroq() {
   if (!groq) {
     const apiKey = process.env.GROQ_API_KEY || "";
@@ -3519,6 +3531,14 @@ function getGoogle() {
     google = google$2.createGoogleGenerativeAI({ apiKey });
   }
   return google;
+}
+function extractJsonObject$1(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return null;
+  }
+  return text.slice(start, end + 1);
 }
 async function generateTextOnly(systemPrompt, userPrompt, conversationHistory) {
   const settings = await getSettings();
@@ -3568,16 +3588,27 @@ async function generateTextOnly(systemPrompt, userPrompt, conversationHistory) {
   });
   return result.text;
 }
-async function generateGeminiMultimodalText(systemPrompt, userPrompt, attachments, conversationHistory) {
+function buildMultimodalReplyPrompt(userPrompt) {
+  return [
+    "Return strict JSON only.",
+    '{"reply":"string","memoryRecord":"string"}',
+    "reply: the exact WhatsApp reply to send next.",
+    "memoryRecord: a concise memory for future turns based on the current attachment(s).",
+    'Use "person sent ..." phrasing. Never say "customer sent".',
+    "Include only durable conversational context that will matter later.",
+    "If the attachment has speech, include the important meaning of what the person said.",
+    "If the attachment is an image, sticker, or video, describe only the relevant context and intent.",
+    "Keep memoryRecord under 35 words when possible.",
+    "If there is nothing worth remembering, return an empty string for memoryRecord.",
+    userPrompt.trim() ? `Current text or caption from the person:
+${userPrompt}` : "There is no text or caption from the person. Base the reply and memory on the attached media."
+  ].join("\n\n");
+}
+async function generateGeminiMultimodalRaw(systemPrompt, userPrompt, attachments, conversationHistory) {
   const settings = await getSettings();
   const { licenseKey, licenseStatus } = settings;
   const gatekeeperUrl = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
-  const promptText = [
-    "Draft the next WhatsApp reply to the contact.",
-    userPrompt.trim() ? `Contact text or caption:
-${userPrompt}` : "The contact did not include any text or caption. Base the reply on the attached media.",
-    "Use the attached media directly. Do not ask another model to interpret it."
-  ].join("\n\n");
+  const promptText = buildMultimodalReplyPrompt(userPrompt);
   const messages = [{ role: "system", content: systemPrompt }];
   if (conversationHistory && conversationHistory.length > 0) {
     messages.push(
@@ -3621,15 +3652,44 @@ ${userPrompt}` : "The contact did not include any text or caption. Base the repl
   });
   return result.text;
 }
+async function generateMultimodalReplyPackage(systemPrompt, userPrompt, attachments, conversationHistory) {
+  const rawText = await generateGeminiMultimodalRaw(
+    systemPrompt,
+    userPrompt,
+    attachments,
+    conversationHistory
+  );
+  const jsonText = extractJsonObject$1(rawText);
+  if (!jsonText) {
+    return {
+      reply: rawText.trim(),
+      memoryRecord: ""
+    };
+  }
+  try {
+    const parsed = multimodalReplySchema.parse(JSON.parse(jsonText));
+    return {
+      reply: parsed.reply.trim(),
+      memoryRecord: parsed.memoryRecord.trim()
+    };
+  } catch (error) {
+    log("WARN", `Failed to parse multimodal reply package JSON: ${error}`);
+    return {
+      reply: rawText.trim(),
+      memoryRecord: ""
+    };
+  }
+}
 async function generateModelText(systemPrompt, userPrompt, options = {}) {
   const attachments = options.multimodalAttachments || [];
   if (attachments.length > 0) {
-    return generateGeminiMultimodalText(
+    const result = await generateMultimodalReplyPackage(
       systemPrompt,
       userPrompt,
       attachments,
       options.conversationHistory
     );
+    return result.reply;
   }
   return generateTextOnly(systemPrompt, userPrompt, options.conversationHistory);
 }
@@ -3962,11 +4022,23 @@ FINAL RULES:
 `
     ].join("\n");
     const conversationMessages = buildConversationMessages(history, userMessage);
-    const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
-      multimodalAttachments,
-      conversationHistory: conversationMessages
-    });
-    let cleanedResponse = textResponse.trim();
+    let mediaMemory = "";
+    let cleanedResponse = "";
+    if (multimodalAttachments.length > 0) {
+      const multimodalResult = await generateMultimodalReplyPackage(
+        fullSystemPrompt,
+        userMessage,
+        multimodalAttachments,
+        conversationMessages
+      );
+      cleanedResponse = multimodalResult.reply.trim();
+      mediaMemory = multimodalResult.memoryRecord.trim();
+    } else {
+      const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
+        conversationHistory: conversationMessages
+      });
+      cleanedResponse = textResponse.trim();
+    }
     if (replyMode === "short_ack" && isOverreachingForShortAck(cleanedResponse)) {
       cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse);
     }
@@ -3983,7 +4055,8 @@ FINAL RULES:
     return {
       text: cleanedResponse,
       sentiment,
-      productIntent
+      productIntent,
+      mediaMemory
     };
   } catch (error) {
     log("ERROR", `AI generation failed: ${error}`);
@@ -5295,13 +5368,14 @@ class WhatsAppClient {
       const bufferedMessages = messages;
       const combinedMultimodal = bufferedMessages.map((m) => m._multimodalContext).filter(Boolean).join("\n\n");
       const combinedAttachments = bufferedMessages.flatMap((m) => m._multimodalAttachments || []);
+      const hasMultimodalAttachments = combinedAttachments.length > 0;
       const judgeInput = combinedMultimodal ? combinedQuery ? `${combinedQuery}
 ${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
       const batchTimestamp = typeof lastMsg.timestamp === "number" ? lastMsg.timestamp * 1e3 : Date.now();
       const existingThreadState = await threadLifecycleService.getState(contactNumber);
       await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp);
       log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`);
-      if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+      if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
         try {
           await embedMessage(contactNumber, "user", effectiveQuery, combinedMultimodal || void 0);
         } catch (embedError) {
@@ -5460,6 +5534,19 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           threadStatusAtCreation: existingThreadState.status
         });
         return { status: "skipped", error: "Empty AI Response" };
+      }
+      const mediaMemoryToPersist = reply.mediaMemory?.trim() || (hasMultimodalAttachments ? combinedAttachments.length === 1 ? "person sent a media attachment." : "person sent multiple media attachments." : "");
+      if (mediaMemoryToPersist) {
+        try {
+          if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+            await embedMessage(contactNumber, "user", effectiveQuery, mediaMemoryToPersist);
+          }
+          await Promise.all(
+            bufferedMessages.filter((message) => (message._multimodalAttachments || []).length > 0).map((message) => saveMessageContext(message.id._serialized, mediaMemoryToPersist))
+          );
+        } catch (memoryError) {
+          log("WARN", `Failed to persist multimodal memory: ${memoryError}`);
+        }
       }
       if (shouldPauseThread) {
         await threadLifecycleService.pauseThread(

@@ -1,7 +1,7 @@
 import { retrieveContext } from './knowledge-base'
 import { getSettings, getCatalog } from './db'
 import { log } from './logger'
-import { generateModelText } from './services/llm-text.service'
+import { generateModelText, generateMultimodalReplyPackage } from './services/llm-text.service'
 import type { MultimodalAttachment } from './services/multimodal.service'
 import type {
     ConversationJudgeResult,
@@ -28,6 +28,7 @@ interface AIReplyResult {
     text: string
     sentiment: 'low' | 'medium' | 'high'
     productIntent?: string
+    mediaMemory?: string
 }
 
 function countWords(text: string): number {
@@ -368,11 +369,24 @@ FINAL RULES:
         ].join('\n')
 
         const conversationMessages = buildConversationMessages(history, userMessage)
-        const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
-            multimodalAttachments,
-            conversationHistory: conversationMessages
-        })
-        let cleanedResponse = textResponse.trim()
+        let mediaMemory = ''
+        let cleanedResponse = ''
+
+        if (multimodalAttachments.length > 0) {
+            const multimodalResult = await generateMultimodalReplyPackage(
+                fullSystemPrompt,
+                userMessage,
+                multimodalAttachments,
+                conversationMessages
+            )
+            cleanedResponse = multimodalResult.reply.trim()
+            mediaMemory = multimodalResult.memoryRecord.trim()
+        } else {
+            const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
+                conversationHistory: conversationMessages
+            })
+            cleanedResponse = textResponse.trim()
+        }
 
         // Only rewrite for short-ack mode, and only for truly standalone reactions
         if (replyMode === 'short_ack' && isOverreachingForShortAck(cleanedResponse)) {
@@ -396,7 +410,8 @@ FINAL RULES:
         return {
             text: cleanedResponse,
             sentiment,
-            productIntent
+            productIntent,
+            mediaMemory
         }
     } catch (error) {
         log('ERROR', `AI generation failed: ${error}`)

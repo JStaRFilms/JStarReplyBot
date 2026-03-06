@@ -1,6 +1,7 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createGroq } from '@ai-sdk/groq'
 import { generateText, type ModelMessage } from 'ai'
+import { z } from 'zod'
 import { getSettings } from '../db'
 import { log } from '../logger'
 import { buildMultimodalUserContent, type MultimodalAttachment } from './multimodal.service'
@@ -11,6 +12,12 @@ let google: ReturnType<typeof createGoogleGenerativeAI> | null = null
 const DEFAULT_TEXT_MODEL = 'moonshotai/kimi-k2-instruct-0905'
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile'
 const DEFAULT_GEMINI_MULTIMODAL_MODEL = 'gemini-2.5-flash-lite'
+const multimodalReplySchema = z.object({
+    reply: z.string(),
+    memoryRecord: z.string().optional().default('')
+})
+
+export type MultimodalReplyPackage = z.infer<typeof multimodalReplySchema>
 
 function getGroq() {
     if (!groq) {
@@ -43,6 +50,17 @@ function getGoogle() {
 interface GenerateModelTextOptions {
     multimodalAttachments?: MultimodalAttachment[]
     conversationHistory?: { role: 'user' | 'assistant'; content: string }[]
+}
+
+function extractJsonObject(text: string): string | null {
+    const start = text.indexOf('{')
+    const end = text.lastIndexOf('}')
+
+    if (start === -1 || end === -1 || end <= start) {
+        return null
+    }
+
+    return text.slice(start, end + 1)
 }
 
 async function generateTextOnly(
@@ -112,7 +130,25 @@ async function generateTextOnly(
     return result.text
 }
 
-async function generateGeminiMultimodalText(
+function buildMultimodalReplyPrompt(userPrompt: string): string {
+    return [
+        'Return strict JSON only.',
+        '{"reply":"string","memoryRecord":"string"}',
+        'reply: the exact WhatsApp reply to send next.',
+        'memoryRecord: a concise memory for future turns based on the current attachment(s).',
+        'Use "person sent ..." phrasing. Never say "customer sent".',
+        'Include only durable conversational context that will matter later.',
+        'If the attachment has speech, include the important meaning of what the person said.',
+        'If the attachment is an image, sticker, or video, describe only the relevant context and intent.',
+        'Keep memoryRecord under 35 words when possible.',
+        'If there is nothing worth remembering, return an empty string for memoryRecord.',
+        userPrompt.trim()
+            ? `Current text or caption from the person:\n${userPrompt}`
+            : 'There is no text or caption from the person. Base the reply and memory on the attached media.'
+    ].join('\n\n')
+}
+
+async function generateGeminiMultimodalRaw(
     systemPrompt: string,
     userPrompt: string,
     attachments: MultimodalAttachment[],
@@ -121,14 +157,7 @@ async function generateGeminiMultimodalText(
     const settings = await getSettings()
     const { licenseKey, licenseStatus } = settings
     const gatekeeperUrl = process.env.GATEKEEPER_URL || 'http://127.0.0.1:3000/api'
-
-    const promptText = [
-        'Draft the next WhatsApp reply to the contact.',
-        userPrompt.trim()
-            ? `Contact text or caption:\n${userPrompt}`
-            : 'The contact did not include any text or caption. Base the reply on the attached media.',
-        'Use the attached media directly. Do not ask another model to interpret it.'
-    ].join('\n\n')
+    const promptText = buildMultimodalReplyPrompt(userPrompt)
 
     const messages: ModelMessage[] = [{ role: 'system', content: systemPrompt }]
 
@@ -181,6 +210,42 @@ async function generateGeminiMultimodalText(
     return result.text
 }
 
+export async function generateMultimodalReplyPackage(
+    systemPrompt: string,
+    userPrompt: string,
+    attachments: MultimodalAttachment[],
+    conversationHistory?: { role: 'user' | 'assistant'; content: string }[]
+): Promise<MultimodalReplyPackage> {
+    const rawText = await generateGeminiMultimodalRaw(
+        systemPrompt,
+        userPrompt,
+        attachments,
+        conversationHistory
+    )
+    const jsonText = extractJsonObject(rawText)
+
+    if (!jsonText) {
+        return {
+            reply: rawText.trim(),
+            memoryRecord: ''
+        }
+    }
+
+    try {
+        const parsed = multimodalReplySchema.parse(JSON.parse(jsonText))
+        return {
+            reply: parsed.reply.trim(),
+            memoryRecord: parsed.memoryRecord.trim()
+        }
+    } catch (error) {
+        log('WARN', `Failed to parse multimodal reply package JSON: ${error}`)
+        return {
+            reply: rawText.trim(),
+            memoryRecord: ''
+        }
+    }
+}
+
 export async function generateModelText(
     systemPrompt: string,
     userPrompt: string,
@@ -189,12 +254,13 @@ export async function generateModelText(
     const attachments = options.multimodalAttachments || []
 
     if (attachments.length > 0) {
-        return generateGeminiMultimodalText(
+        const result = await generateMultimodalReplyPackage(
             systemPrompt,
             userPrompt,
             attachments,
             options.conversationHistory
         )
+        return result.reply
     }
 
     return generateTextOnly(systemPrompt, userPrompt, options.conversationHistory)
