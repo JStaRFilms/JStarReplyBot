@@ -3,6 +3,7 @@ import { z } from 'zod'
 // ============ Settings ============
 export const SettingsSchema = z.object({
     draftMode: z.boolean().default(true),
+    replyToUnreadBacklog: z.boolean().default(false),
     ignoreGroups: z.boolean().default(true),
     ignoreStatuses: z.boolean().default(true),
     unsavedContactsOnly: z.boolean().default(false),
@@ -10,9 +11,15 @@ export const SettingsSchema = z.object({
     safeModeEnabled: z.boolean().default(true),
     minDelay: z.number().min(3).max(30).default(5),
     maxDelay: z.number().min(5).max(60).default(15),
-    systemPrompt: z.string().default(
-        'You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly.'
-    ),
+    // Identity & Persona
+    identity: z.object({
+        mode: z.enum(['me', 'assistant']).default('assistant'),
+        customInstructions: z.string().default('')
+    }).default({}),
+
+    // Legacy (Deprecated in favor of identity.customInstructions)
+    systemPrompt: z.string().default(''),
+
     licenseKey: z.string().optional(),
     blacklist: z.array(z.string()).default([]),
     whitelist: z.array(z.string()).default([]),
@@ -31,6 +38,7 @@ export const SettingsSchema = z.object({
     // New Features
     voiceEnabled: z.boolean().default(false),
     visionEnabled: z.boolean().default(false),
+    // Personas (Legacy - to be removed)
     personas: z.array(z.object({
         id: z.string(),
         name: z.string(),
@@ -75,8 +83,7 @@ export const SettingsSchema = z.object({
 
     moodDetection: z.object({
         enabled: z.boolean().default(true),
-        sensitivity: z.enum(['low', 'medium', 'high']).default('medium'),
-        autoRespond: z.boolean().default(false)
+        sensitivity: z.enum(['low', 'medium', 'high']).default('medium')
     }).default({}),
 
     personalAnalytics: z.object({
@@ -181,9 +188,12 @@ export interface StyleProfile {
     perChat: Record<string, PerChatStyle>
 }
 
-// ============ Draft Message ============
+// ============ Approval Queue ============
+export type ApprovalItemStatus = 'draft' | 'skipped'
+
 export interface DraftMessage {
     id: string
+    status: ApprovalItemStatus
     chatId: string
     contactName: string
     contactNumber: string
@@ -191,7 +201,11 @@ export interface DraftMessage {
     query: string
     proposedReply: string
     sentiment: 'low' | 'medium' | 'high'
+    skipReason?: string
     isHandover?: boolean
+    handoverReason?: string
+    judgeSummary?: string
+    threadStatusAtCreation?: ThreadStatus
     createdAt: number
 }
 
@@ -232,6 +246,11 @@ export interface Stats {
     messagesSent: number
     timeSavedMinutes: number
     leadsCaptured: number
+    customersHelped: number
+    // Tracking
+    uniqueContactIds: string[]
+    lastResetDate: string
+    dailyUniqueContactIds: string[]
 }
 
 // ============ Connection Status ============
@@ -247,6 +266,7 @@ export const IPC_CHANNELS = {
     // QR Auth
     GET_QR: 'auth:get-qr',
     ON_QR: 'auth:on-qr',
+    ON_AUTHENTICATED: 'auth:on-authenticated',
     ON_READY: 'auth:on-ready',
     ON_DISCONNECTED: 'auth:on-disconnected',
 
@@ -344,6 +364,43 @@ export interface QueueProcessedEvent {
     timestamp: number
     status: 'sent' | 'failed' | 'skipped' | 'drafted'
     error?: string
+}
+
+// ============ Conversation Judge ============
+export type ThreadStatus = 'active' | 'paused' | 'dead'
+
+export type ConversationSessionState = 'fresh_day' | 'continuing' | 'unresolved' | 'paused' | 'dead'
+
+export type MoodTrend = 'escalating' | 'de_escalating' | 'steady' | 'unknown'
+
+export interface ConversationJudgeResult {
+    primaryMood: string
+    moodConfidence: number
+    sessionState: ConversationSessionState
+    continuityReason: string
+    toneGuidance: string
+    styleCuesToMirror: string[]
+    clichesToAvoid: string[]
+    shouldAutoReply: boolean
+    shouldCreateDraft: boolean
+    shouldPauseThread: boolean
+    handoverReason?: string
+}
+
+export interface ThreadLifecycleState {
+    contactId: string
+    status: ThreadStatus
+    pausedAt?: number
+    deadAt?: number
+    pauseReason?: string
+    lastOwnerOutgoingAt?: number
+    lastIncomingAt?: number
+    lastAutoReplyAt?: number
+    lastJudgeSummary?: string
+    rollingPrimaryMood?: string
+    rollingMoodConfidence?: number
+    rollingMoodTrend?: MoodTrend
+    lastSessionState?: ConversationSessionState
 }
 
 // ============ IPC Payloads ============

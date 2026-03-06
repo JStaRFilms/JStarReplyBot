@@ -1,0 +1,100 @@
+diff --git a/src/Client.js b/src/Client.js
+index f68491fd06c6f206e1ad8e178293fc4b4f12e30f..9a75f9a9197662e9c8cfaa6244289745bdf6a45a 100644
+--- a/src/Client.js
++++ b/src/Client.js	
+@@ -232,6 +232,24 @@ class Client extends EventEmitter {
+                 }
+ 
+                 if (isCometOrAbove) {
++                    await this.pupPage.evaluate(async () => {
++                        const targetABFlag = 'wa_web_disable_prefetch_loadables';
++                        const abPropConfigs = window.require('WAWebABPropsConfigs')?.ABPropConfigs || {};
++                        const hasPrefetchFlag = !!abPropConfigs[targetABFlag];
++
++                        if (hasPrefetchFlag) {
++                            const isUsingPrefetchLoadables = await window.require('WAWebABProps').getABPropConfigValue(targetABFlag);
++
++                            if (isUsingPrefetchLoadables) {
++                                await window.require('WAWebPrefetchLoadables')();
++                            }
++                        }
++
++                        const profileBundle = window.require('WAWebProfileDrawerLoadableRequireBundle');
++                        if (profileBundle?.requireBundle) {
++                            await profileBundle.requireBundle();
++                        }
++                    });
+                     await this.pupPage.evaluate(ExposeStore);
+                 } else {
+                     // make sure all modules are ready before injection
+diff --git a/src/util/Injected/Store.js b/src/util/Injected/Store.js
+index 8f56a56ba6ab99d08750302c5ed4450c24004947..73e701c754fee4c614380f6b2b5629e41163a2f4 100644
+--- a/src/util/Injected/Store.js
++++ b/src/util/Injected/Store.js	
+@@ -44,6 +44,36 @@ exports.ExposeStore = () => {
+     };
+ 
+     window.Store = Object.assign({}, window.require('WAWebCollections'));
++
++    const LazyLoadMap = {
++        WAWebSetPushnameConnAction: 'WAWebProfileDrawerLoadableRequireBundle',
++        WAWebChatForwardMessage: 'WAWebForwardMessageModalLoadable'
++    };
++
++    window.Store.resolveModule = async (moduleName) => {
++        let module = window.require(moduleName);
++        if (module) return module;
++
++        const bundleName = LazyLoadMap[moduleName];
++        if (!bundleName) {
++            throw new Error(`Module '${moduleName}' not found`);
++        }
++
++        const bundle = window.require(bundleName);
++
++        if (bundle?.requireBundle) {
++            await bundle.requireBundle();
++        }
++
++        if (bundle?.loadBundle) {
++            await bundle.loadBundle();
++        }
++
++        module = window.require(moduleName);
++        if (module) return module;
++
++        throw new Error(`Module '${moduleName}' not found`);
++    };
+     window.Store.AppState = window.require('WAWebSocketModel').Socket;
+     window.Store.BlockContact = window.require('WAWebBlockContactAction');
+     window.Store.Conn = window.require('WAWebConnModel').Conn;
+@@ -116,15 +146,25 @@ exports.ExposeStore = () => {
+ 
+     window.Store.Settings = {
+         ...window.require('WAWebUserPrefsGeneral'),
+-        ...window.require('WAWebUserPrefsNotifications'),
+-        setPushname: window.require('WAWebSetPushnameConnAction').setPushname
++        ...window.require('WAWebUserPrefsNotifications')
++    };
++    window.Store.Settings.setPushname = async (name) => {
++        try {
++            const module = await window.Store.resolveModule('WAWebSetPushnameConnAction');
++            return module.setPushname(name);
++        } catch (e) {
++            console.error('Failed to load WAWebSetPushnameConnAction', e);
++            return false;
++        }
+     };
+     window.Store.NumberInfo = {
+         ...window.require('WAPhoneUtils'),
+         ...window.require('WAPhoneFindCC')
+     };
+-    window.Store.ForwardUtils = {
+-        ...window.require('WAWebChatForwardMessage')
++    window.Store.ForwardUtils = {};
++    window.Store.ForwardUtils.forwardMessages = async (data) => {
++        const module = await window.Store.resolveModule('WAWebChatForwardMessage');
++        return await module.forwardMessages(data);
+     };
+     window.Store.PinnedMsgUtils = {
+         ...window.require('WAWebPinInChatSchema'),

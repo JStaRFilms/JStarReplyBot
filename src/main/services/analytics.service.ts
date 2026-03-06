@@ -1,5 +1,5 @@
 import { log } from '../logger'
-import { getSettings, incrementStats } from '../db'
+import { getSettings, incrementStats, getStats, saveStats } from '../db'
 
 export interface AnalyticsData {
     messagesSent: number
@@ -42,9 +42,14 @@ export class AnalyticsService {
     private static instance: AnalyticsService
     private messageHistory: MessageAnalytics[] = []
     private readonly MAX_HISTORY_SIZE = 10000
+    private broadcast?: (channel: string, data: any) => void
 
     private constructor() {
         // Initialize with any existing data
+    }
+
+    public setBroadcast(fn: (channel: string, data: any) => void) {
+        this.broadcast = fn
     }
 
     public static getInstance(): AnalyticsService {
@@ -73,7 +78,63 @@ export class AnalyticsService {
         }
 
         const now = Date.now()
+        const dateStr = new Date().toISOString().split('T')[0] ?? ''
         const messageLength = messageText ? messageText.length : 0
+
+        // --- 1. Real Stats Tracking ---
+        const currentStats = await getStats()
+        let uniqueContacts = new Set(currentStats.uniqueContactIds || [])
+        let dailyContacts = new Set(currentStats.dailyUniqueContactIds || [])
+        let lastReset = currentStats.lastResetDate
+        let leads = currentStats.leadsCaptured || 0
+        let customersHelped = currentStats.customersHelped || 0
+
+        let statsUpdated = false
+
+        // Check for daily reset
+        if (lastReset !== dateStr) {
+            dailyContacts.clear()
+            lastReset = dateStr
+            statsUpdated = true
+        }
+
+        // Track Customers Helped (Unique & Daily)
+        // We count interaction if we sent a message OR they sent one (active conversation)
+        if (!uniqueContacts.has(contactId)) {
+            uniqueContacts.add(contactId)
+            customersHelped++
+            statsUpdated = true
+        }
+
+        if (!dailyContacts.has(contactId)) {
+            dailyContacts.add(contactId)
+            statsUpdated = true
+        }
+
+        // Lead Detection (Heuristic)
+        if (direction === 'sent' && messageText) {
+            const leadKeywords = /price|cost|how much|buy|interested|purchase/i
+            if (leadKeywords.test(messageText)) {
+                leads++
+                statsUpdated = true
+                log('INFO', `Lead Detected: ${contactId}`)
+            }
+        }
+
+        if (statsUpdated) {
+            await saveStats({
+                uniqueContactIds: Array.from(uniqueContacts),
+                dailyUniqueContactIds: Array.from(dailyContacts),
+                lastResetDate: lastReset,
+                customersHelped,
+                leadsCaptured: leads
+            })
+        }
+
+
+        // --- End Real Stats Tracking ---
+
+        log('INFO', `Analytics Debug: Updated Stats? ${statsUpdated}. Unique Contacts: ${uniqueContacts.size}. Daily: ${dailyContacts.size}`)
 
         const analyticsEntry: MessageAnalytics = {
             messageId,
@@ -105,13 +166,32 @@ export class AnalyticsService {
             this.messageHistory = this.messageHistory.slice(-this.MAX_HISTORY_SIZE)
         }
 
-        // Update stats
+        // Update basic counters
         if (direction === 'sent') {
             await incrementStats({ messagesSent: 1 })
+
+            // Track Interaction (Customers Helped)
+            const { trackInteraction } = await import('../db')
+            await trackInteraction(contactId)
 
             // Calculate time saved
             const timeSaved = this.calculateTimeSaved(messageLength, wasAutoReplied)
             await incrementStats({ timeSavedMinutes: timeSaved })
+        }
+
+        // Lead Detection (Received messages asking about price/buying)
+        if (direction === 'received' && messageText) {
+            const leadKeywords = /price|cost|how much|buy|interested|purchase|pay|account/i
+            if (leadKeywords.test(messageText)) {
+                await incrementStats({ leadsCaptured: 1 })
+                log('INFO', `Lead Detected: ${contactId}`)
+            }
+        }
+
+        // Broadcast update
+        if (this.broadcast) {
+            const freshStats = await getStats()
+            this.broadcast('stats:on-update', freshStats)
         }
 
         log('INFO', `Tracked ${direction} message for ${contactId} (${messageLength} chars)`)

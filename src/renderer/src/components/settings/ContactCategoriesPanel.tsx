@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Plus, Edit, Trash2, Users } from 'lucide-react'
+import { Edit, Trash2, Users } from 'lucide-react'
 
 interface ContactCategory {
     id: string

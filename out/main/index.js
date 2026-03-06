@@ -36,9 +36,9 @@ const fs = require("fs");
 const generativeAi = require("@google/generative-ai");
 const whatsappWeb_js = require("whatsapp-web.js");
 const qrcode = require("qrcode");
+const google$2 = require("@ai-sdk/google");
 const groq$1 = require("@ai-sdk/groq");
 const ai = require("ai");
-const google$1 = require("@ai-sdk/google");
 function _interopNamespaceDefault(e) {
   const n = Object.create(null, { [Symbol.toStringTag]: { value: "Module" } });
   if (e) {
@@ -299,6 +299,7 @@ class JSONFile extends DataFile {
 }
 const SettingsSchema = zod.z.object({
   draftMode: zod.z.boolean().default(true),
+  replyToUnreadBacklog: zod.z.boolean().default(false),
   ignoreGroups: zod.z.boolean().default(true),
   ignoreStatuses: zod.z.boolean().default(true),
   unsavedContactsOnly: zod.z.boolean().default(false),
@@ -306,9 +307,13 @@ const SettingsSchema = zod.z.object({
   safeModeEnabled: zod.z.boolean().default(true),
   minDelay: zod.z.number().min(3).max(30).default(5),
   maxDelay: zod.z.number().min(5).max(60).default(15),
-  systemPrompt: zod.z.string().default(
-    "You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly."
-  ),
+  // Identity & Persona
+  identity: zod.z.object({
+    mode: zod.z.enum(["me", "assistant"]).default("assistant"),
+    customInstructions: zod.z.string().default("")
+  }).default({}),
+  // Legacy (Deprecated in favor of identity.customInstructions)
+  systemPrompt: zod.z.string().default(""),
   licenseKey: zod.z.string().optional(),
   blacklist: zod.z.array(zod.z.string()).default([]),
   whitelist: zod.z.array(zod.z.string()).default([]),
@@ -326,6 +331,7 @@ const SettingsSchema = zod.z.object({
   // New Features
   voiceEnabled: zod.z.boolean().default(false),
   visionEnabled: zod.z.boolean().default(false),
+  // Personas (Legacy - to be removed)
   personas: zod.z.array(zod.z.object({
     id: zod.z.string(),
     name: zod.z.string(),
@@ -367,8 +373,7 @@ const SettingsSchema = zod.z.object({
   })).default([]),
   moodDetection: zod.z.object({
     enabled: zod.z.boolean().default(true),
-    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium"),
-    autoRespond: zod.z.boolean().default(false)
+    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium")
   }).default({}),
   personalAnalytics: zod.z.object({
     enabled: zod.z.boolean().default(true),
@@ -406,6 +411,7 @@ const IPC_CHANNELS = {
   // QR Auth
   GET_QR: "auth:get-qr",
   ON_QR: "auth:on-qr",
+  ON_AUTHENTICATED: "auth:on-authenticated",
   ON_READY: "auth:on-ready",
   ON_DISCONNECTED: "auth:on-disconnected",
   // Settings
@@ -546,17 +552,30 @@ function generateSeedData() {
     }
   };
 }
+function normalizeApprovalItem(draft) {
+  return {
+    ...draft,
+    status: draft.status || "draft",
+    proposedReply: draft.proposedReply || "",
+    sentiment: draft.sentiment || "medium"
+  };
+}
 const defaultData = {
   settings: SettingsSchema.parse({}),
   stats: {
     messagesSent: 0,
     timeSavedMinutes: 0,
-    leadsCaptured: 0
+    leadsCaptured: 0,
+    customersHelped: 0,
+    uniqueContactIds: [],
+    lastResetDate: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "",
+    dailyUniqueContactIds: []
   },
   documents: [],
   catalog: [],
   drafts: [],
   messageContexts: {},
+  threadStates: {},
   styleProfile: {
     global: {
       vocabulary: [],
@@ -578,7 +597,58 @@ async function initDatabase() {
   const adapter = new JSONFile(dbPath);
   db$2 = new Low(adapter, defaultData);
   await db$2.read();
-  db$2.data = { ...defaultData, ...db$2.data };
+  const rawData = db$2.data || defaultData;
+  const migratedThreadStates = {
+    ...Object.fromEntries(
+      Object.entries(rawData.sessions || {}).map(([contactId, session]) => [
+        contactId,
+        {
+          contactId,
+          status: "active",
+          lastIncomingAt: session.lastInteractionTime,
+          lastJudgeSummary: session.currentTopic ? `Migrated legacy topic: ${session.currentTopic}` : "Migrated from legacy session state",
+          rollingMoodTrend: "unknown",
+          lastSessionState: "continuing"
+        }
+      ])
+    ),
+    ...rawData.threadStates || {}
+  };
+  const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem);
+  db$2.data = {
+    ...defaultData,
+    ...rawData,
+    drafts: migratedDrafts,
+    threadStates: migratedThreadStates,
+    settings: SettingsSchema.parse({
+      ...rawData.settings || {},
+      moodDetection: {
+        ...defaultData.settings.moodDetection,
+        ...rawData.settings?.moodDetection || {}
+      },
+      identity: {
+        ...defaultData.settings.identity,
+        ...rawData.settings?.identity || {}
+      }
+    }),
+    stats: {
+      ...defaultData.stats,
+      ...rawData.stats || {}
+    },
+    styleProfile: {
+      ...defaultData.styleProfile,
+      ...rawData.styleProfile || {},
+      global: {
+        ...defaultData.styleProfile.global,
+        ...rawData.styleProfile?.global || {},
+        patterns: {
+          ...defaultData.styleProfile.global.patterns,
+          ...rawData.styleProfile?.global?.patterns || {}
+        }
+      },
+      perChat: rawData.styleProfile?.perChat || {}
+    }
+  };
   await db$2.write();
 }
 function getDb() {
@@ -619,6 +689,35 @@ async function incrementStats(updates) {
   await db2.write();
   return db2.data.stats;
 }
+async function trackInteraction(contactId) {
+  const db2 = getDb();
+  await db2.read();
+  const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "";
+  let isNew = false;
+  let isNewToday = false;
+  if (!db2.data.stats.uniqueContactIds.includes(contactId)) {
+    db2.data.stats.uniqueContactIds.push(contactId);
+    db2.data.stats.customersHelped += 1;
+    isNew = true;
+  }
+  if (db2.data.stats.lastResetDate !== today) {
+    db2.data.stats.lastResetDate = today;
+    db2.data.stats.dailyUniqueContactIds = [contactId];
+    isNewToday = true;
+  } else if (!db2.data.stats.dailyUniqueContactIds.includes(contactId)) {
+    db2.data.stats.dailyUniqueContactIds.push(contactId);
+    isNewToday = true;
+  }
+  await db2.write();
+  return { isNew, isNewToday };
+}
+async function saveStats(updates) {
+  const db2 = getDb();
+  await db2.read();
+  db2.data.stats = { ...db2.data.stats, ...updates };
+  await db2.write();
+  return db2.data.stats;
+}
 async function getDocuments() {
   const db2 = getDb();
   await db2.read();
@@ -639,12 +738,12 @@ async function removeDocument(id) {
 async function getDrafts() {
   const db2 = getDb();
   await db2.read();
-  return db2.data.drafts || [];
+  return (db2.data.drafts || []).map(normalizeApprovalItem);
 }
 async function addDraft(draft) {
   const db2 = getDb();
   await db2.read();
-  db2.data.drafts.push(draft);
+  db2.data.drafts.push(normalizeApprovalItem(draft));
   await db2.write();
 }
 async function removeDraft(id) {
@@ -658,7 +757,7 @@ async function updateDraft(id, updates) {
   await db2.read();
   const idx = db2.data.drafts.findIndex((d) => d.id === id);
   if (idx !== -1) {
-    db2.data.drafts[idx] = { ...db2.data.drafts[idx], ...updates };
+    db2.data.drafts[idx] = normalizeApprovalItem({ ...db2.data.drafts[idx], ...updates });
     await db2.write();
   }
 }
@@ -731,6 +830,26 @@ async function saveStyleProfile(profile) {
   await db2.write();
   return db2.data.styleProfile;
 }
+async function getThreadState(contactId) {
+  const db2 = getDb();
+  await db2.read();
+  return db2.data.threadStates?.[contactId] || null;
+}
+async function updateThreadState(contactId, updates) {
+  const db2 = getDb();
+  await db2.read();
+  if (!db2.data.threadStates) db2.data.threadStates = {};
+  const existing = db2.data.threadStates[contactId] || {
+    contactId,
+    status: "active",
+    rollingMoodTrend: "unknown",
+    lastSessionState: "fresh_day"
+  };
+  const updated = { ...existing, ...updates, contactId };
+  db2.data.threadStates[contactId] = updated;
+  await db2.write();
+  return updated;
+}
 const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty({
   __proto__: null,
   addCatalogItem,
@@ -745,16 +864,20 @@ const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty
   getSettings,
   getStats,
   getStyleProfile,
+  getThreadState,
   incrementStats,
   initDatabase,
   removeDocument,
   removeDraft,
   saveMessageContext,
   saveSettings,
+  saveStats,
   saveStyleProfile,
   seedDatabase,
+  trackInteraction,
   updateCatalogItem,
-  updateDraft
+  updateDraft,
+  updateThreadState
 }, Symbol.toStringTag, { value: "Module" }));
 const logs = [];
 const MAX_LOGS = 1e3;
@@ -784,24 +907,50 @@ function exportLogs() {
     return `[${time}] ${entry.level}: ${entry.message}`;
   }).join("\n");
 }
-const DEFAULT_EMBEDDING_MODEL = "text-embedding-004";
-let lancedb$1 = null;
-let db$1 = null;
-let table = null;
+const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001";
 let genAI = null;
 function getGenAI() {
   if (!genAI) {
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || "";
     if (!apiKey) {
-      const error = "Gemini API key is required. Set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY in .env.local";
-      log("ERROR", error);
-      throw new Error(error);
+      throw new Error("Gemini API key is required. Set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY in .env.local");
     }
-    log("INFO", "Gemini API key loaded successfully");
     genAI = new generativeAi.GoogleGenerativeAI(apiKey);
   }
   return genAI;
 }
+function isMissingModelError(error) {
+  const message = String(error).toLowerCase();
+  return message.includes("404") || message.includes("not found") || message.includes("is not supported");
+}
+function getDefaultEmbeddingModel() {
+  return process.env.GEMINI_EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL;
+}
+async function embedWithGemini(text) {
+  const configuredModel = getDefaultEmbeddingModel();
+  const candidateModels = Array.from(/* @__PURE__ */ new Set([configuredModel, DEFAULT_EMBEDDING_MODEL]));
+  let lastError = null;
+  for (const modelName of candidateModels) {
+    try {
+      const model = getGenAI().getGenerativeModel({ model: modelName });
+      const result = await model.embedContent(text);
+      if (modelName !== configuredModel) {
+        log("WARN", `[Embeddings] Falling back from ${configuredModel} to ${modelName}`);
+      }
+      return result.embedding.values;
+    } catch (error) {
+      lastError = error;
+      if (!isMissingModelError(error) || modelName === candidateModels[candidateModels.length - 1]) {
+        throw error;
+      }
+      log("WARN", `[Embeddings] Model ${modelName} unavailable, trying ${DEFAULT_EMBEDDING_MODEL}`);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+let lancedb$1 = null;
+let db$1 = null;
+let table = null;
 async function initLanceDB() {
   if (db$1) return;
   try {
@@ -848,10 +997,12 @@ async function getEmbedding$1(text) {
       log("ERROR", `Gatekeeper embed error: ${error}`);
     }
   }
-  const embeddingModel = process.env.GEMINI_EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL;
-  const model = getGenAI().getGenerativeModel({ model: embeddingModel });
-  const result = await model.embedContent(text);
-  return result.embedding.values;
+  try {
+    return await embedWithGemini(text);
+  } catch (error) {
+    log("ERROR", `Local Gemini embed error: ${error}`);
+    return [];
+  }
 }
 function chunkText(text, chunkSize = 500, overlap = 50) {
   const chunks = [];
@@ -1172,10 +1323,8 @@ const styleProfileService = new StyleProfileService();
 class MoodDetectionService {
   static instance;
   emotionKeywords = {};
-  _toneModifiers = {};
   constructor() {
     this.initializeEmotionKeywords();
-    this.initializeToneModifiers();
   }
   static getInstance() {
     if (!MoodDetectionService.instance) {
@@ -1322,17 +1471,6 @@ class MoodDetectionService {
         "clarify",
         "🤔"
       ]
-    };
-  }
-  initializeToneModifiers() {
-    this._toneModifiers = {
-      "positive": 1,
-      "negative": -1,
-      "neutral": 0,
-      "excited": 1.2,
-      "calm": 0.5,
-      "urgent": 0.8,
-      "casual": 0.3
     };
   }
   /**
@@ -1537,7 +1675,11 @@ class AnalyticsService {
   static instance;
   messageHistory = [];
   MAX_HISTORY_SIZE = 1e4;
+  broadcast;
   constructor() {
+  }
+  setBroadcast(fn) {
+    this.broadcast = fn;
   }
   static getInstance() {
     if (!AnalyticsService.instance) {
@@ -1554,7 +1696,47 @@ class AnalyticsService {
       return;
     }
     const now = Date.now();
+    const dateStr = (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "";
     const messageLength = messageText ? messageText.length : 0;
+    const currentStats = await getStats();
+    let uniqueContacts = new Set(currentStats.uniqueContactIds || []);
+    let dailyContacts = new Set(currentStats.dailyUniqueContactIds || []);
+    let lastReset = currentStats.lastResetDate;
+    let leads = currentStats.leadsCaptured || 0;
+    let customersHelped = currentStats.customersHelped || 0;
+    let statsUpdated = false;
+    if (lastReset !== dateStr) {
+      dailyContacts.clear();
+      lastReset = dateStr;
+      statsUpdated = true;
+    }
+    if (!uniqueContacts.has(contactId)) {
+      uniqueContacts.add(contactId);
+      customersHelped++;
+      statsUpdated = true;
+    }
+    if (!dailyContacts.has(contactId)) {
+      dailyContacts.add(contactId);
+      statsUpdated = true;
+    }
+    if (direction === "sent" && messageText) {
+      const leadKeywords = /price|cost|how much|buy|interested|purchase/i;
+      if (leadKeywords.test(messageText)) {
+        leads++;
+        statsUpdated = true;
+        log("INFO", `Lead Detected: ${contactId}`);
+      }
+    }
+    if (statsUpdated) {
+      await saveStats({
+        uniqueContactIds: Array.from(uniqueContacts),
+        dailyUniqueContactIds: Array.from(dailyContacts),
+        lastResetDate: lastReset,
+        customersHelped,
+        leadsCaptured: leads
+      });
+    }
+    log("INFO", `Analytics Debug: Updated Stats? ${statsUpdated}. Unique Contacts: ${uniqueContacts.size}. Daily: ${dailyContacts.size}`);
     const analyticsEntry = {
       messageId,
       timestamp: now,
@@ -1577,8 +1759,21 @@ class AnalyticsService {
     }
     if (direction === "sent") {
       await incrementStats({ messagesSent: 1 });
+      const { trackInteraction: trackInteraction2 } = await Promise.resolve().then(() => db$3);
+      await trackInteraction2(contactId);
       const timeSaved = this.calculateTimeSaved(messageLength, wasAutoReplied);
       await incrementStats({ timeSavedMinutes: timeSaved });
+    }
+    if (direction === "received" && messageText) {
+      const leadKeywords = /price|cost|how much|buy|interested|purchase|pay|account/i;
+      if (leadKeywords.test(messageText)) {
+        await incrementStats({ leadsCaptured: 1 });
+        log("INFO", `Lead Detected: ${contactId}`);
+      }
+    }
+    if (this.broadcast) {
+      const freshStats = await getStats();
+      this.broadcast("stats:on-update", freshStats);
     }
     log("INFO", `Tracked ${direction} message for ${contactId} (${messageLength} chars)`);
   }
@@ -3147,212 +3342,64 @@ function registerIpcHandlers(whatsappClient) {
     }
   });
 }
-let groq = null;
-function getGroq() {
-  if (!groq) {
-    const apiKey = process.env.GROQ_API_KEY || "";
-    if (!apiKey) {
-      log("WARN", "No GROQ_API_KEY found in .env.local");
-    } else {
-      log("INFO", `Groq API key loaded (${apiKey.substring(0, 8)}...)`);
-    }
-    groq = groq$1.createGroq({ apiKey });
-  }
-  return groq;
-}
-async function generateAIReply(userMessage, systemPrompt, history = [], multimodalContext, styleContext, contactId, contactName) {
-  try {
-    const context = await retrieveContext(userMessage);
-    const settings = await getSettings();
-    const { botName, currency, licenseKey, licenseStatus, edition } = settings;
-    const profile = settings.businessProfile;
-    let personalContextBlock = "";
-    let moodContextBlock = "";
-    let responseGuidanceBlock = "";
-    if (edition === "personal" && contactId) ;
-    const catalog = await getCatalog();
-    const catalogBlock = catalog.length > 0 ? `
-
---- PRODUCT CATALOG ---
-${catalog.map((c) => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.inStock ? "In Stock" : "Out of Stock"}`).join("\n")}
---- END CATALOG ---
-` : "";
-    const contextBlock = context.length > 0 ? `
-
---- BUSINESS KNOWLEDGE ---
-${context.join("\n\n")}
---- END KNOWLEDGE ---
-` : "";
-    const profileBlock = `
-You are ${botName}, a helpful AI assistant working for ${profile.name || "our business"}.
-Industry: ${profile.industry || "General"}
-Target Audience: ${profile.targetAudience}
-Tone: ${profile.tone}
-${profile.description}`;
-    const historyBlock = history.length > 0 ? `
-
---- CONVERSATION HISTORY ---
-${history.map((m) => `${m.role === "user" ? "User" : "You"}: ${m.content}`).join("\n")}
---- END HISTORY ---
-` : "";
-    const multimodalBlock = multimodalContext ? `
-
---- MEDIA CONTEXT ---
-The user shared media. Here is the analysis:
-${multimodalContext}
-
-RESPOND BASED ON THE [TYPE] AND [INTENT]:
-- MEME: React to the humor/mood, don't describe the image. Just vibe with it.
-- PRODUCT: Answer questions about the product naturally.
-- SCREENSHOT: Respond to the content shown.
-- SELFIE: Compliment or engage naturally.
---- END MEDIA CONTEXT ---
-` : "";
-    const styleBlock = styleContext ? `
---- STYLE INSTRUCTIONS (OWNER VOICE) ---
-You are replying as "JStar" but attempting to mimic the owner's texting style.
-Vocabulary: Use these words/phrases if natural: ${styleContext.vocabulary.join(", ")}
-Sentence Style: ${styleContext.patterns.sentenceStyle} length sentences.
-Emoji Usage: ${styleContext.patterns.emojiUsage === "none" ? "NO emojis" : `Use ${styleContext.patterns.emojiUsage} emojis`}.
-Ends with Period: ${styleContext.patterns.endsWithPeriod ? "YES" : "NO (drop final period)"}.
-
-Banned Phrases: ${styleContext.bannedPhrases.join(", ")}
-
-Sample Messages (Mimic this vibe):
-${styleContext.sampleMessages.map((m) => `"${m}"`).join("\n")}
---- END STYLE INSTRUCTIONS ---
-` : "";
-    const fullSystemPrompt = `${systemPrompt}
-${profileBlock}
-${catalogBlock}
-${contextBlock}
-${historyBlock}
-${moodContextBlock}
-${personalContextBlock}
-${responseGuidanceBlock}
-${multimodalBlock}
-${styleBlock}
-
-IMPORTANT INSTRUCTIONS:
-1. Your name is ${botName}. You are NOT the business owner, you work for them.
-2. ALWAYS use ${currency} for currency (e.g. ${currency}1,000). Never use '$' unless explicitly asked.
-3. STRICTLY ADHERE TO THE PRODUCT CATALOG. Do not invent products or sell items mentioned in the generic description unless they explicitly appear in the CATALOG list.
-4. If a user asks for a product not in the catalog, politely say you don't have it and offer an alternative from the catalog.
-5. Keep responses concise and friendly (under 200 characters if possible)
-6. If you detect the user is asking about a specific product, mention it naturally
-7. If the user seems frustrated (sentiment: high), be extra empathetic
-8. Never admit you are an AI unless directly asked
-9. Use natural, conversational language
-10. Match the specified Tone (${profile.tone}) in your writing style.
-11. If MEDIA CONTEXT is provided, TREAT IT AS DIRECT USER INPUT. Do NOT say "I see you sent an image" or "According to the analysis". React naturally. (e.g., If the image contains a "Merry Christmas" flyer, reply "Merry Christmas!"; if it shows a product, answer questions about it).
-12. USE PERSONAL CONTEXT when available to make responses more relevant and personalized. Consider the contact's category, mood, and preferences.
-13. ADJUST TONE based on mood detection and personal context guidance.
-
-Analyze the user's message for:
-- Sentiment level (low/medium/high frustration)
-- Product intent (what product/service they're asking about)
-- Mood and emotional state (if Personal edition)
-
-Respond with a helpful reply.`;
-    let textResponse = "";
-    if (licenseStatus === "active" && licenseKey) {
-      log("INFO", "Using Gatekeeper (Licensed) via fetch");
-      const GATEKEEPER_URL = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
-      try {
-        const response = await fetch(`${GATEKEEPER_URL}/chat`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${licenseKey}`
-          },
-          body: JSON.stringify({
-            model: "moonshotai/kimi-k2-instruct-0905",
-            messages: [
-              { role: "system", content: fullSystemPrompt },
-              { role: "user", content: userMessage }
-            ]
-          })
-        });
-        if (!response.ok) {
-          const errorText = await response.text();
-          log("ERROR", `Gatekeeper request failed: ${response.status} - ${errorText}`);
-          throw new Error(`Gatekeeper Error: ${response.status}`);
-        }
-        const data = await response.json();
-        textResponse = data.text || "";
-      } catch (gkError) {
-        log("ERROR", `Gatekeeper call failed: ${gkError}. Falling back to local Groq.`);
-        const result = await ai.generateText({
-          model: getGroq()("llama-3.3-70b-versatile"),
-          system: fullSystemPrompt,
-          messages: [{ role: "user", content: userMessage }]
-        });
-        textResponse = result.text;
-      }
-    } else {
-      log("INFO", "Using local Groq API (Dev/Trial/Fallback)");
-      const result = await ai.generateText({
-        model: getGroq()("llama-3.3-70b-versatile"),
-        system: fullSystemPrompt,
-        messages: [{ role: "user", content: userMessage }]
-      });
-      textResponse = result.text;
-    }
-    const sentiment = detectSentiment(userMessage);
-    const productIntent = detectProductIntent(userMessage);
-    if (edition === "personal" && contactId) ;
-    log("AI", `Generated reply (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
-    return {
-      text: textResponse,
-      sentiment,
-      productIntent
-    };
-  } catch (error) {
-    log("ERROR", `AI generation failed: ${error}`);
-    return null;
-  }
-}
-function detectSentiment(text) {
-  const lowerText = text.toLowerCase();
-  const highIndicators = ["urgent", "angry", "frustrated", "terrible", "worst", "hate", "ridiculous", "unacceptable", "immediately", "!!!"];
-  const mediumIndicators = ["disappointed", "confused", "waiting", "problem", "issue", "wrong", "late", "delayed"];
-  if (highIndicators.some((indicator) => lowerText.includes(indicator))) {
-    return "high";
-  }
-  if (mediumIndicators.some((indicator) => lowerText.includes(indicator))) {
-    return "medium";
-  }
-  return "low";
-}
-function detectProductIntent(text) {
-  const productPatterns = [
-    /(?:about|buy|purchase|order|price of|cost of|interested in)\s+(?:the\s+)?(\w+(?:\s+\w+)?)/i,
-    /(?:your|the)\s+(\w+(?:\s+\w+)?)\s+(?:product|service|plan|package)/i
-  ];
-  for (const pattern of productPatterns) {
-    const match = text.match(pattern);
-    if (match?.[1]) {
-      return match[1].trim();
-    }
-  }
-  return void 0;
-}
-let google = null;
-function getGoogle() {
-  if (!google) {
+let google$1 = null;
+function getGoogle$1() {
+  if (!google$1) {
     const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || "";
     if (!apiKey) {
       log("WARN", "No GEMINI_API_KEY found (Local Dev). Multimodal features may fail if not licensed.");
     }
-    google = google$1.createGoogleGenerativeAI({ apiKey });
+    google$1 = google$2.createGoogleGenerativeAI({ apiKey });
   }
-  return google;
+  return google$1;
+}
+function getAttachmentLabel(mode) {
+  switch (mode) {
+    case "audio":
+      return "Voice note or audio clip";
+    case "video":
+      return "Video attachment";
+    case "sticker":
+      return "Sticker attachment";
+    case "image":
+    default:
+      return "Image attachment";
+  }
+}
+function sanitizeMediaType(mimeType) {
+  return (mimeType.split(";")[0] || mimeType).trim();
+}
+function createMultimodalAttachment(mode, base64Data, mimeType) {
+  return {
+    mode,
+    data: base64Data,
+    mediaType: sanitizeMediaType(mimeType),
+    label: getAttachmentLabel(mode)
+  };
+}
+function toUserContentPart(attachment) {
+  return {
+    type: "file",
+    data: attachment.data,
+    mediaType: attachment.mediaType
+  };
+}
+function buildMultimodalUserContent(prompt, attachments) {
+  const content = [{ type: "text", text: prompt }];
+  attachments.forEach((attachment, index2) => {
+    content.push({
+      type: "text",
+      text: `Attachment ${index2 + 1}: ${attachment.label}`
+    });
+    content.push(toUserContentPart(attachment));
+  });
+  return content;
 }
 async function analyzeMedia(mode, base64Data, mimeType) {
   try {
     const settings = await getSettings();
     const { licenseKey, licenseStatus } = settings;
-    const cleanMime = (mimeType.split(";")[0] || mimeType).trim();
+    const attachment = createMultimodalAttachment(mode, base64Data, mimeType);
     let prompt = "";
     if (mode === "audio") {
       prompt = "Transcribe this audio message exactly as spoken. If it contains a question or request, summarize the intent at the end in brackets [Intent: ...].";
@@ -3392,26 +3439,8 @@ Then provide:
 
 Be concise. Focus on INTENT over literal visual description.`;
     }
-    const content = [{ type: "text", text: prompt }];
-    if (mode === "image") {
-      content.push({
-        type: "image",
-        image: base64Data
-      });
-    } else if (mode === "sticker") {
-      content.push({
-        type: "image",
-        image: base64Data,
-        mimeType: cleanMime
-      });
-    } else {
-      content.push({
-        type: "file",
-        data: base64Data,
-        mimeType: cleanMime
-      });
-    }
-    log("DEBUG", `[Multimodal] Sending payload: ${cleanMime} (${base64Data.length} chars)`);
+    const content = buildMultimodalUserContent(prompt, [attachment]);
+    log("DEBUG", `[Multimodal] Sending payload: ${attachment.mediaType} (${base64Data.length} chars)`);
     let output = "";
     if (licenseStatus === "active" && licenseKey) {
       log("INFO", "[Multimodal] Using Gatekeeper (Licensed) via fetch");
@@ -3439,7 +3468,7 @@ Be concise. Focus on INTENT over literal visual description.`;
         output = data.text || "";
       } catch (gkError) {
         log("ERROR", `[Multimodal] Gatekeeper call failed: ${gkError}. Falling back to local Google.`);
-        const googleProvider = getGoogle();
+        const googleProvider = getGoogle$1();
         if (!googleProvider) {
           log("WARN", "Google AI provider not initialized for local fallback");
           return null;
@@ -3451,7 +3480,7 @@ Be concise. Focus on INTENT over literal visual description.`;
         output = result.text;
       }
     } else {
-      const googleProvider = getGoogle();
+      const googleProvider = getGoogle$1();
       if (!googleProvider) {
         log("WARN", "Google AI provider not initialized for local fallback");
         return null;
@@ -3469,6 +3498,667 @@ ${output}`);
     log("ERROR", `Multimodal analysis failed (${mode}): ${error}`);
     return null;
   }
+}
+let groq = null;
+let google = null;
+const DEFAULT_TEXT_MODEL = "moonshotai/kimi-k2-instruct-0905";
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+const DEFAULT_GEMINI_MULTIMODAL_MODEL = "gemini-2.5-flash-lite";
+const multimodalReplySchema = zod.z.object({
+  reply: zod.z.string(),
+  memoryRecord: zod.z.string().optional().default("")
+});
+function getGroq() {
+  if (!groq) {
+    const apiKey = process.env.GROQ_API_KEY || "";
+    if (!apiKey) {
+      log("WARN", "No GROQ_API_KEY found in .env.local");
+    } else {
+      log("INFO", `Groq API key loaded (${apiKey.substring(0, 8)}...)`);
+    }
+    groq = groq$1.createGroq({ apiKey });
+  }
+  return groq;
+}
+function getGoogle() {
+  if (!google) {
+    const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || "";
+    if (!apiKey) {
+      log("WARN", "No GEMINI_API_KEY found in .env.local");
+    } else {
+      log("INFO", `Gemini API key loaded (${apiKey.substring(0, 8)}...)`);
+    }
+    google = google$2.createGoogleGenerativeAI({ apiKey });
+  }
+  return google;
+}
+function extractJsonObject$1(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return null;
+  }
+  return text.slice(start, end + 1);
+}
+async function generateTextOnly(systemPrompt, userPrompt, conversationHistory) {
+  const settings = await getSettings();
+  const { licenseKey, licenseStatus } = settings;
+  const messages = [
+    { role: "system", content: systemPrompt }
+  ];
+  if (conversationHistory && conversationHistory.length > 0) {
+    for (const msg of conversationHistory) {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+  } else {
+    messages.push({ role: "user", content: userPrompt });
+  }
+  if (licenseStatus === "active" && licenseKey) {
+    const gatekeeperUrl = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
+    try {
+      const response = await fetch(`${gatekeeperUrl}/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${licenseKey}`
+        },
+        body: JSON.stringify({
+          model: DEFAULT_TEXT_MODEL,
+          messages,
+          temperature: 0.75
+        })
+      });
+      if (!response.ok) {
+        const errorText = await response.text();
+        log("ERROR", `Gatekeeper request failed: ${response.status} - ${errorText}`);
+        throw new Error(`Gatekeeper Error: ${response.status}`);
+      }
+      const data = await response.json();
+      return data.text || "";
+    } catch (error) {
+      log("ERROR", `Gatekeeper call failed: ${error}. Falling back to local Groq.`);
+    }
+  }
+  const aiMessages = conversationHistory && conversationHistory.length > 0 ? conversationHistory.map((m) => ({ role: m.role, content: m.content })) : [{ role: "user", content: userPrompt }];
+  const result = await ai.generateText({
+    model: getGroq()(DEFAULT_GROQ_MODEL),
+    system: systemPrompt,
+    messages: aiMessages,
+    temperature: 0.75
+  });
+  return result.text;
+}
+function buildMultimodalReplyPrompt(userPrompt) {
+  return [
+    "Return strict JSON only.",
+    '{"reply":"string","memoryRecord":"string"}',
+    "reply: the exact WhatsApp reply to send next.",
+    "memoryRecord: a concise memory for future turns based on the current attachment(s).",
+    'Use "person sent ..." phrasing. Never say "customer sent".',
+    "Include only durable conversational context that will matter later.",
+    "If the attachment has speech, include the important meaning of what the person said.",
+    "If the attachment is an image, sticker, or video, describe only the relevant context and intent.",
+    "Keep memoryRecord under 35 words when possible.",
+    "If there is nothing worth remembering, return an empty string for memoryRecord.",
+    userPrompt.trim() ? `Current text or caption from the person:
+${userPrompt}` : "There is no text or caption from the person. Base the reply and memory on the attached media."
+  ].join("\n\n");
+}
+async function generateGeminiMultimodalRaw(systemPrompt, userPrompt, attachments, conversationHistory) {
+  const settings = await getSettings();
+  const { licenseKey, licenseStatus } = settings;
+  const gatekeeperUrl = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
+  const promptText = buildMultimodalReplyPrompt(userPrompt);
+  const messages = [{ role: "system", content: systemPrompt }];
+  if (conversationHistory && conversationHistory.length > 0) {
+    messages.push(
+      ...conversationHistory.slice(0, -1).map((message) => ({
+        role: message.role,
+        content: message.content
+      }))
+    );
+  }
+  messages.push({
+    role: "user",
+    content: buildMultimodalUserContent(promptText, attachments)
+  });
+  if (licenseStatus === "active" && licenseKey) {
+    try {
+      const response = await fetch(`${gatekeeperUrl}/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${licenseKey}`
+        },
+        body: JSON.stringify({
+          model: DEFAULT_GEMINI_MULTIMODAL_MODEL,
+          messages
+        })
+      });
+      if (!response.ok) {
+        const errorText = await response.text();
+        log("ERROR", `Gatekeeper multimodal request failed: ${response.status} - ${errorText}`);
+        throw new Error(`Gatekeeper Error: ${response.status}`);
+      }
+      const data = await response.json();
+      return data.text || "";
+    } catch (error) {
+      log("ERROR", `Gatekeeper multimodal call failed: ${error}. Falling back to local Gemini.`);
+    }
+  }
+  const result = await ai.generateText({
+    model: getGoogle()(DEFAULT_GEMINI_MULTIMODAL_MODEL),
+    messages
+  });
+  return result.text;
+}
+async function generateMultimodalReplyPackage(systemPrompt, userPrompt, attachments, conversationHistory) {
+  const rawText = await generateGeminiMultimodalRaw(
+    systemPrompt,
+    userPrompt,
+    attachments,
+    conversationHistory
+  );
+  const jsonText = extractJsonObject$1(rawText);
+  if (!jsonText) {
+    return {
+      reply: rawText.trim(),
+      memoryRecord: ""
+    };
+  }
+  try {
+    const parsed = multimodalReplySchema.parse(JSON.parse(jsonText));
+    return {
+      reply: parsed.reply.trim(),
+      memoryRecord: parsed.memoryRecord.trim()
+    };
+  } catch (error) {
+    log("WARN", `Failed to parse multimodal reply package JSON: ${error}`);
+    return {
+      reply: rawText.trim(),
+      memoryRecord: ""
+    };
+  }
+}
+async function generateModelText(systemPrompt, userPrompt, options = {}) {
+  const attachments = options.multimodalAttachments || [];
+  if (attachments.length > 0) {
+    const result = await generateMultimodalReplyPackage(
+      systemPrompt,
+      userPrompt,
+      attachments,
+      options.conversationHistory
+    );
+    return result.reply;
+  }
+  return generateTextOnly(systemPrompt, userPrompt, options.conversationHistory);
+}
+function countWords(text) {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+function hasExplicitQuestion(text) {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) {
+    return false;
+  }
+  return trimmed.includes("?") || /^(what|why|how|when|where|who|which|did|do|does|can|could|would|will|are|is|am|was|were|should)\b/.test(trimmed);
+}
+function isTransactionalOrRequest(text) {
+  const lowerText = text.toLowerCase();
+  return /(price|cost|how much|available|stock|order|buy|purchase|send|share|help|need|want|looking for|tell me|explain|where|when|can you|could you|would you|please)/.test(lowerText);
+}
+function hasOpinionOrStance(text) {
+  const opinionWords = [
+    "mad",
+    "crazy",
+    "wild",
+    "sad",
+    "bad",
+    "good",
+    "love",
+    "hate",
+    "true",
+    "false",
+    "real",
+    "fake",
+    "unrealistic",
+    "terrible",
+    "amazing",
+    "beautiful",
+    "ugly",
+    "wrong",
+    "right",
+    "stupid",
+    "smart",
+    "funny",
+    "scary",
+    "annoying",
+    "ridiculous",
+    "disgusting",
+    "people",
+    "always",
+    "never",
+    "everyone",
+    "nobody",
+    "think",
+    "agree",
+    "disagree",
+    "wish",
+    "hope",
+    "feel",
+    "believe"
+  ];
+  return opinionWords.some((word) => {
+    const regex = new RegExp(`\\b${word}\\b`, "i");
+    return regex.test(text);
+  });
+}
+function getReplyMode(userMessage, sentiment, ownerReplyHistory) {
+  const lowerText = userMessage.toLowerCase().trim();
+  if (!lowerText || sentiment !== "low") {
+    return "full";
+  }
+  if (hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
+    return "full";
+  }
+  if (hasOpinionOrStance(lowerText)) {
+    return ownerReplyHistory.length > 0 ? "conversational" : "full";
+  }
+  const wordCount = countWords(lowerText);
+  const pureReactions = [
+    "lol",
+    "loll",
+    "lmao",
+    "lmfao",
+    "haha",
+    "hehe",
+    "hihi",
+    "ok",
+    "okay",
+    "k",
+    "kk",
+    "alright",
+    "aight",
+    "oh",
+    "ohh",
+    "ohhh",
+    "hmm",
+    "hmmm",
+    "ah",
+    "ahh",
+    "nice",
+    "cool",
+    "bet",
+    "wow",
+    "omg",
+    "damn",
+    "sheesh",
+    "fr",
+    "ikr",
+    "smh",
+    "nah"
+  ];
+  if (wordCount <= 2) {
+    const words = lowerText.replace(/[^\w\s]/g, "").split(/\s+/).filter(Boolean);
+    const allReactions = words.every((w) => pureReactions.includes(w));
+    if (allReactions) return "short_ack";
+  }
+  if (wordCount <= 6 && ownerReplyHistory.length > 0) {
+    return "conversational";
+  }
+  if (wordCount <= 3) {
+    return "short_ack";
+  }
+  return "full";
+}
+function isOverreachingForShortAck(reply) {
+  const trimmed = reply.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const sentenceCount = trimmed.split(/[.!?]+/).map((segment) => segment.trim()).filter(Boolean).length;
+  return hasExplicitQuestion(trimmed) || countWords(trimmed) > 8 || sentenceCount > 1;
+}
+function normalizeForReuseCheck(text) {
+  return text.toLowerCase().replace(/\[[^\]]+\]/g, " ").replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+function isTooSimilarToPriorReply(reply, priorReplies) {
+  if (countWords(reply) < 3) {
+    return false;
+  }
+  const normalizedReply = normalizeForReuseCheck(reply);
+  if (!normalizedReply) {
+    return false;
+  }
+  return priorReplies.some((priorReply) => {
+    const normalizedPrior = normalizeForReuseCheck(priorReply);
+    if (!normalizedPrior || normalizedPrior.length < 8) {
+      return false;
+    }
+    return normalizedReply === normalizedPrior || normalizedReply.includes(normalizedPrior) || normalizedPrior.includes(normalizedReply);
+  });
+}
+async function rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, originalReply) {
+  const rewriteSystemPrompt = [
+    fullSystemPrompt,
+    `
+SHORT ACKNOWLEDGEMENT REWRITE:
+- The incoming message only needs a brief natural reaction.
+- Return one short text message the owner could send next.
+- Use 2 to 6 words.
+- No questions.
+- No explanations.
+- No advice.
+- No new topic.
+- No quotation marks.
+- Examples:
+  - Incoming: "lol fr" -> Reply: "fr 😂"
+  - Incoming: "that's wild" -> Reply: "no cap"
+  - Incoming: "haha okay" -> Reply: "bet 😂"
+`
+  ].join("\n");
+  const rewriteUserPrompt = [
+    `Incoming message: ${userMessage}`,
+    `Overreaching draft: ${originalReply}`,
+    "Rewrite it as a short acknowledgement."
+  ].join("\n");
+  const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim();
+  return rewritten || originalReply;
+}
+async function rewriteAsFreshReply(fullSystemPrompt, userMessage, originalReply, priorReplies) {
+  const rewriteSystemPrompt = [
+    fullSystemPrompt,
+    `
+FRESH REPLY REWRITE:
+- The draft below repeats or continues one of the owner's earlier replies too closely.
+- Write a fresh reply to the latest incoming message.
+- Match tone and brevity, but not wording.
+- Do not repeat, quote, or lightly paraphrase any prior owner reply.
+- Respond to the latest incoming message first.
+`
+  ].join("\n");
+  const rewriteUserPrompt = [
+    `Latest incoming message: ${userMessage}`,
+    `Draft that is too similar to an earlier reply: ${originalReply}`,
+    `Prior owner replies to avoid reusing:
+${priorReplies.slice(0, 6).map((reply) => `- ${reply}`).join("\n")}`,
+    "Rewrite the draft so it feels natural and new."
+  ].join("\n");
+  const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim();
+  return rewritten || originalReply;
+}
+function buildStyleBlock(styleContext, judgeResult) {
+  const styleLines = [];
+  if (styleContext) {
+    styleLines.push(`Vocabulary you may reuse if natural: ${styleContext.vocabulary.join(", ") || "None"}`);
+    styleLines.push(`Sentence style: ${styleContext.patterns.sentenceStyle}`);
+    styleLines.push(`Emoji usage: ${styleContext.patterns.emojiUsage}`);
+    styleLines.push(`Drop final period: ${styleContext.patterns.endsWithPeriod ? "no" : "yes"}`);
+    styleLines.push(`Known banned phrases: ${styleContext.bannedPhrases.join(", ") || "None"}`);
+    if (styleContext.sampleMessages.length > 0) {
+      styleLines.push("Grounding samples:");
+      styleLines.push(...styleContext.sampleMessages.slice(0, 5).map((message) => `- ${message}`));
+    }
+  }
+  if (judgeResult) {
+    styleLines.push(`Judge-approved cues to mirror: ${judgeResult.styleCuesToMirror.join(", ") || "None"}`);
+    styleLines.push(`Judge-approved cliches to avoid: ${judgeResult.clichesToAvoid.join(", ") || "None"}`);
+  }
+  if (styleLines.length === 0) {
+    return "";
+  }
+  return `
+--- STYLE PROFILE ---
+${styleLines.join("\n")}
+--- END STYLE PROFILE ---
+`;
+}
+async function generateAIReply(request) {
+  const {
+    userMessage,
+    systemPrompt = "",
+    history = [],
+    memoryHints = [],
+    multimodalContext,
+    multimodalAttachments = [],
+    styleContext,
+    judgeResult,
+    threadState,
+    ownerReplyHistory = [],
+    deliveryMode = "auto_reply"
+  } = request;
+  if (threadState.status === "paused" || threadState.status === "dead") {
+    return null;
+  }
+  try {
+    const [context, settings, catalog] = await Promise.all([
+      retrieveContext(userMessage),
+      getSettings(),
+      getCatalog()
+    ]);
+    const sentiment = detectSentiment(userMessage);
+    const replyMode = getReplyMode(userMessage, sentiment, ownerReplyHistory);
+    const { botName, currency, edition } = settings;
+    const profile = settings.businessProfile;
+    const styleBlock = buildStyleBlock(styleContext, judgeResult);
+    const catalogBlock = catalog.length > 0 ? `
+--- PRODUCT CATALOG ---
+${catalog.map((c) => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.inStock ? "In Stock" : "Out of Stock"}`).join("\n")}
+--- END PRODUCT CATALOG ---
+` : "";
+    const contextBlock = context.length > 0 ? `
+--- KNOWLEDGE ---
+${context.join("\n\n")}
+--- END KNOWLEDGE ---
+` : "";
+    const memoryHintsBlock = memoryHints.length > 0 ? `
+--- RELEVANT EARLIER CONTEXT ---
+${memoryHints.map((hint) => `- ${hint}`).join("\n")}
+Use this only as background context when helpful. Do not quote it or continue it as if it were the latest turn.
+--- END RELEVANT EARLIER CONTEXT ---
+` : "";
+    const ownerHistoryBlock = ownerReplyHistory.length > 0 ? `
+--- RECENT OWNER STYLE REFERENCES ---
+${ownerReplyHistory.slice(0, 5).map((message) => `- ${message}`).join("\n")}
+Use these only to calibrate tone, brevity, and vocabulary. Do not repeat them verbatim, continue an old thought, or reuse the same line.
+--- END RECENT OWNER STYLE REFERENCES ---
+` : "";
+    const multimodalBlock = multimodalContext ? `
+--- MEDIA CONTEXT ---
+${multimodalContext}
+--- END MEDIA CONTEXT ---
+` : "";
+    const judgeBlock = `
+--- JUDGE OUTPUT ---
+Primary mood: ${judgeResult.primaryMood}
+Mood confidence: ${judgeResult.moodConfidence.toFixed(2)}
+Session state: ${judgeResult.sessionState}
+Continuity reason: ${judgeResult.continuityReason}
+Tone guidance: ${judgeResult.toneGuidance}
+Should auto reply: ${judgeResult.shouldAutoReply ? "yes" : "no"}
+Should create draft: ${judgeResult.shouldCreateDraft ? "yes" : "no"}
+Should pause thread: ${judgeResult.shouldPauseThread ? "yes" : "no"}
+Handover reason: ${judgeResult.handoverReason || "None"}
+--- END JUDGE OUTPUT ---
+`;
+    const identityMode = settings.identity?.mode || "assistant";
+    const customInstructions = settings.identity?.customInstructions || "";
+    const profileBlock = `
+Industry: ${profile.industry || "General"}
+Target Audience: ${profile.targetAudience || "General"}
+Tone: ${profile.tone}
+Description: ${profile.description || "None"}
+`;
+    const baseIdentityPrompt = identityMode === "me" ? `
+You are the owner of this WhatsApp account.
+Write like the owner would naturally text in this chat.
+Do not present yourself as an AI.
+Respond to the latest incoming message first.
+Use past owner messages only as style reference, never as lines to repeat.
+` : `
+You are ${botName}, a helpful AI assistant working for ${profile.name || "the owner"}.
+${profileBlock}
+Identify yourself as an assistant only if asked.
+`;
+    const deliveryBlock = deliveryMode === "draft" ? `
+This output is a DRAFT for the owner to review manually.
+Write a reply the owner could plausibly send next.
+Do not mention uncertainty, drafting, or internal rules.
+` : `
+This output will be sent automatically if it passes runtime checks.
+`;
+    let situationalGuidanceBlock = "";
+    if (replyMode === "short_ack") {
+      situationalGuidanceBlock = `
+MINIMAL REACTION MODE:
+- This is a standalone reaction with no real content to engage with.
+- Reply with 1-4 words maximum. A reaction, not a conversation.
+- No questions. No new topics. No advice.
+- Examples: "lol", "fr", "😂", "bet"
+`;
+    } else if (replyMode === "conversational") {
+      situationalGuidanceBlock = `
+CONVERSATIONAL MODE:
+- This is casual mid-conversation banter.
+- Reply naturally like a friend would - 1 to 2 sentences max.
+- Match the owner's tone and brevity, not the exact wording of any earlier reply.
+- Add a fresh reaction or take. Do not just agree, echo, or continue an unfinished earlier line.
+- Focus on the latest incoming message, then keep the thread moving naturally.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
+- No assistant-speak. No motivational quotes. No over-explaining.
+`;
+    } else {
+      situationalGuidanceBlock = `
+FULL REPLY MODE:
+- This message needs a substantive reply.
+- Answer the contact's topic directly and clearly.
+- Match the contact's message length proportionally.
+- Use 1 to 3 sentences unless the topic genuinely requires more.
+- If product catalog or knowledge context matches, use it. Otherwise rely on conversation context.
+- Do not end with a question unless the contact asked a question or explicitly requested help.
+`;
+    }
+    const fullSystemPrompt = [
+      baseIdentityPrompt,
+      customInstructions ? `
+--- CUSTOM RULES ---
+${customInstructions}
+--- END CUSTOM RULES ---
+` : "",
+      systemPrompt,
+      styleBlock,
+      judgeBlock,
+      deliveryBlock,
+      catalogBlock,
+      contextBlock,
+      memoryHintsBlock,
+      ownerHistoryBlock,
+      multimodalBlock,
+      situationalGuidanceBlock,
+      `
+FINAL RULES:
+1. Produce only the reply text. Nothing else.
+2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
+3. No fake empathy. No motivational padding. Be human, direct, and grounded.
+4. Follow the latest incoming message first. Earlier replies are context, not templates.
+5. Match tone and brevity from prior owner replies, but never reuse a whole line or lightly paraphrase one.
+6. If session state is fresh_day, a light opener is allowed, but keep it brief.
+7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
+8. Use ${currency} for prices.
+9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
+10. Do NOT end with a question unless the contact asked a question or explicitly requested help.
+11. Never continue an older owner message as if it were the next line in the thread.
+`
+    ].join("\n");
+    const conversationMessages = buildConversationMessages(history, userMessage);
+    let mediaMemory = "";
+    let cleanedResponse = "";
+    if (multimodalAttachments.length > 0) {
+      const multimodalResult = await generateMultimodalReplyPackage(
+        fullSystemPrompt,
+        userMessage,
+        multimodalAttachments,
+        conversationMessages
+      );
+      cleanedResponse = multimodalResult.reply.trim();
+      mediaMemory = multimodalResult.memoryRecord.trim();
+    } else {
+      const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
+        conversationHistory: conversationMessages
+      });
+      cleanedResponse = textResponse.trim();
+    }
+    if (replyMode === "short_ack" && isOverreachingForShortAck(cleanedResponse)) {
+      cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse);
+    }
+    const priorReplyCandidates = [
+      ...history.filter((item) => item.role === "model").map((item) => item.content),
+      ...ownerReplyHistory
+    ];
+    if (isTooSimilarToPriorReply(cleanedResponse, priorReplyCandidates)) {
+      cleanedResponse = await rewriteAsFreshReply(
+        fullSystemPrompt,
+        userMessage,
+        cleanedResponse,
+        priorReplyCandidates
+      );
+    }
+    cleanedResponse = cleanedResponse.trim();
+    if (!cleanedResponse) {
+      return null;
+    }
+    const productIntent = detectProductIntent(userMessage);
+    if (edition === "personal" && request.contactId) {
+      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
+    } else {
+      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
+    }
+    return {
+      text: cleanedResponse,
+      sentiment,
+      productIntent,
+      mediaMemory
+    };
+  } catch (error) {
+    log("ERROR", `AI generation failed: ${error}`);
+    return null;
+  }
+}
+function buildConversationMessages(history, currentMessage) {
+  const messages = [];
+  for (const item of history.slice(-10)) {
+    messages.push({
+      role: item.role === "user" ? "user" : "assistant",
+      content: item.content
+    });
+  }
+  messages.push({ role: "user", content: currentMessage });
+  return messages;
+}
+function detectSentiment(text) {
+  const lowerText = text.toLowerCase();
+  const highIndicators = ["urgent", "angry", "frustrated", "terrible", "worst", "hate", "ridiculous", "unacceptable", "immediately", "!!!"];
+  const mediumIndicators = ["disappointed", "confused", "waiting", "problem", "issue", "wrong", "late", "delayed"];
+  if (highIndicators.some((indicator) => lowerText.includes(indicator))) {
+    return "high";
+  }
+  if (mediumIndicators.some((indicator) => lowerText.includes(indicator))) {
+    return "medium";
+  }
+  return "low";
+}
+function detectProductIntent(text) {
+  const productPatterns = [
+    /(?:about|buy|purchase|order|price of|cost of|interested in)\s+(?:the\s+)?(\w+(?:\s+\w+)?)/i,
+    /(?:your|the)\s+(\w+(?:\s+\w+)?)\s+(?:product|service|plan|package)/i
+  ];
+  for (const pattern of productPatterns) {
+    const match = text.match(pattern);
+    if (match?.[1]) {
+      return match[1].trim();
+    }
+  }
+  return void 0;
 }
 class SmartQueueService {
   buffers = /* @__PURE__ */ new Map();
@@ -3679,16 +4369,12 @@ async function getEmbedding(text) {
       log("ERROR", `Gatekeeper embed error: ${error}`);
     }
   }
-  const { GoogleGenerativeAI } = await import("@google/generative-ai");
-  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || "";
-  if (!apiKey) {
-    log("WARN", "No Gemini API key for conversation memory embedding");
+  try {
+    return await embedWithGemini(text);
+  } catch (error) {
+    log("ERROR", `Conversation memory Gemini embed error: ${error}`);
     return [];
   }
-  const genAI2 = new GoogleGenerativeAI(apiKey);
-  const model = genAI2.getGenerativeModel({ model: "text-embedding-004" });
-  const result = await model.embedContent(text);
-  return result.embedding.values;
 }
 async function embedMessage(contactId, role, content, mediaContext) {
   try {
@@ -3835,6 +4521,273 @@ const conversationMemory_service = /* @__PURE__ */ Object.freeze(/* @__PURE__ */
   pruneOldMemory,
   recallMemory
 }, Symbol.toStringTag, { value: "Module" }));
+const FRESH_DAY_GAP_MS = 12 * 60 * 60 * 1e3;
+const OWNER_REPLY_BLOCK_MS = 5 * 60 * 1e3;
+const judgeSchema = zod.z.object({
+  primaryMood: zod.z.string(),
+  moodConfidence: zod.z.number().min(0).max(1),
+  sessionState: zod.z.enum(["fresh_day", "continuing", "unresolved"]),
+  continuityReason: zod.z.string(),
+  toneGuidance: zod.z.string(),
+  styleCuesToMirror: zod.z.array(zod.z.string()).nullish().transform((value) => value ?? []),
+  clichesToAvoid: zod.z.array(zod.z.string()).nullish().transform((value) => value ?? []),
+  shouldAutoReply: zod.z.boolean(),
+  shouldCreateDraft: zod.z.boolean(),
+  shouldPauseThread: zod.z.boolean(),
+  handoverReason: zod.z.string().nullish().transform((value) => value ?? void 0)
+});
+function normalizeTextList(values, limit = 6) {
+  return Array.from(new Set((values || []).map((value) => value.trim()).filter(Boolean))).slice(0, limit);
+}
+function isDifferentDay(previousTimestamp, currentTimestamp) {
+  const previous = new Date(previousTimestamp);
+  const current = new Date(currentTimestamp);
+  return previous.getFullYear() !== current.getFullYear() || previous.getMonth() !== current.getMonth() || previous.getDate() !== current.getDate();
+}
+function getOwnerReplyWindowState(input, now) {
+  const lastOwnerOutgoingAt = input.rollingState.lastOwnerOutgoingAt;
+  const hasRecentOwnerReply = input.ownerReplyHistory.length > 0 && !!lastOwnerOutgoingAt;
+  if (!hasRecentOwnerReply || !lastOwnerOutgoingAt) {
+    return {
+      hasRecentOwnerReply: false,
+      contactRepliedAfterOwner: false,
+      shouldBlockAutoReply: false
+    };
+  }
+  const contactRepliedAfterOwner = input.currentIncomingAt > lastOwnerOutgoingAt;
+  const withinQuietWindow = now - lastOwnerOutgoingAt < OWNER_REPLY_BLOCK_MS;
+  return {
+    hasRecentOwnerReply,
+    contactRepliedAfterOwner,
+    shouldBlockAutoReply: withinQuietWindow && !contactRepliedAfterOwner
+  };
+}
+function applyOwnerReplyGuard(result, ownerReplyWindow) {
+  if (result.shouldPauseThread || result.shouldCreateDraft) {
+    return result;
+  }
+  if (ownerReplyWindow.shouldBlockAutoReply) {
+    return {
+      ...result,
+      shouldAutoReply: false,
+      continuityReason: "You already answered a moment ago, so automation stayed out of the way.",
+      toneGuidance: "Stay silent unless the contact sends something new after the owner reply.",
+      handoverReason: "You already replied a moment ago, so I stayed quiet."
+    };
+  }
+  if (ownerReplyWindow.contactRepliedAfterOwner && !result.shouldAutoReply) {
+    return {
+      ...result,
+      shouldAutoReply: true,
+      handoverReason: void 0,
+      continuityReason: "The contact replied after your last message, so this should continue naturally.",
+      toneGuidance: "Reply like the thread is already in motion. No reset-style opener."
+    };
+  }
+  return result;
+}
+function getSensitivityProfile(sensitivity) {
+  switch (sensitivity) {
+    case "low":
+      return { subtleSignalThreshold: 3, description: "Only react to strong unresolved or mood signals." };
+    case "high":
+      return { subtleSignalThreshold: 1, description: "React to subtle unresolved or mood cues quickly." };
+    default:
+      return { subtleSignalThreshold: 2, description: "Balance caution with continuity." };
+  }
+}
+function buildFallbackResult(input, now) {
+  const state = input.rollingState;
+  const text = input.currentIncomingBatch.toLowerCase();
+  const sensitivity = getSensitivityProfile(input.settings.moodDetection.sensitivity);
+  const ownerReplyWindow = getOwnerReplyWindowState(input, now);
+  const strongUnresolvedSignals = [
+    "still",
+    "again",
+    "not answered",
+    "you missed",
+    "confused",
+    "what do you mean",
+    "i do not get it",
+    "???",
+    "??"
+  ];
+  const subtleSignals = [
+    "wait",
+    "so",
+    "then",
+    "okay but",
+    "why though",
+    "hmm",
+    "alright but"
+  ];
+  const strongSignalCount = strongUnresolvedSignals.filter((signal) => text.includes(signal)).length;
+  const subtleSignalCount = subtleSignals.filter((signal) => text.includes(signal)).length;
+  const humanRequested = input.settings.humanHandoverEnabled && ["human", "real person", "agent", "support", "customer service"].some((signal) => text.includes(signal));
+  let primaryMood = "neutral";
+  let moodConfidence = 0;
+  if (input.settings.moodDetection.enabled) {
+    if (/(angry|annoyed|frustrated|upset|hate|ridiculous|tired)/.test(text)) {
+      primaryMood = "frustrated";
+      moodConfidence = 0.72;
+    } else if (/(sad|hurt|down|cry|miss you)/.test(text)) {
+      primaryMood = "sad";
+      moodConfidence = 0.68;
+    } else if (/(love|haha|lol|lmao|excited|great|amazing)/.test(text)) {
+      primaryMood = "warm";
+      moodConfidence = 0.65;
+    } else if (/\?/.test(text)) {
+      primaryMood = "curious";
+      moodConfidence = 0.58;
+    } else {
+      primaryMood = "neutral";
+      moodConfidence = 0.5;
+    }
+  } else {
+    primaryMood = "unknown";
+    moodConfidence = 0;
+  }
+  const lastTouch = state.lastOwnerOutgoingAt || state.lastAutoReplyAt || state.lastIncomingAt || 0;
+  const idleMs = lastTouch ? now - lastTouch : Number.POSITIVE_INFINITY;
+  const freshDay = !lastTouch || idleMs >= FRESH_DAY_GAP_MS && isDifferentDay(lastTouch, now);
+  const unresolved = humanRequested || strongSignalCount > 0 || subtleSignalCount >= sensitivity.subtleSignalThreshold || state.lastSessionState === "unresolved";
+  const sessionState = unresolved ? "unresolved" : freshDay ? "fresh_day" : "continuing";
+  let continuityReason = freshDay ? "A new day and a long pause make this feel like a fresh session." : "Recent activity suggests this is the same ongoing thread.";
+  if (unresolved) {
+    continuityReason = humanRequested ? "The contact explicitly asked for a human handoff." : "The message reads like an unresolved follow-up that needs owner review.";
+  }
+  const shouldPauseThread = unresolved;
+  const shouldCreateDraft = unresolved;
+  const shouldAutoReply = !unresolved && !ownerReplyWindow.shouldBlockAutoReply;
+  if (ownerReplyWindow.shouldBlockAutoReply && !unresolved) {
+    continuityReason = "You already answered a moment ago, so automation stayed out of the way.";
+  } else if (ownerReplyWindow.contactRepliedAfterOwner && !unresolved) {
+    continuityReason = "The contact replied after your last message, so this should continue naturally.";
+  }
+  return applyOwnerReplyGuard({
+    primaryMood,
+    moodConfidence,
+    sessionState,
+    continuityReason,
+    toneGuidance: unresolved ? "Keep the draft grounded, specific, and continuity-aware. Do not use fake empathy." : freshDay ? "Use a light opener, then get to the point quickly." : "Reply like the thread is already in motion. No reset-style opener.",
+    styleCuesToMirror: normalizeTextList([
+      input.styleProfile?.patterns.sentenceStyle ? `${input.styleProfile.patterns.sentenceStyle} sentences` : "",
+      input.styleProfile?.patterns.emojiUsage && input.styleProfile.patterns.emojiUsage !== "none" ? `${input.styleProfile.patterns.emojiUsage} emoji usage` : "",
+      ...(input.styleProfile?.vocabulary || []).slice(0, 2)
+    ]),
+    clichesToAvoid: normalizeTextList([
+      "How can I help you?",
+      "I understand how you feel",
+      "Thanks for reaching out",
+      ...input.styleProfile?.bannedPhrases || []
+    ]),
+    shouldAutoReply,
+    shouldCreateDraft,
+    shouldPauseThread,
+    handoverReason: humanRequested ? "Contact requested a human response" : unresolved ? "Judge flagged uncertainty" : void 0
+  }, ownerReplyWindow);
+}
+function extractJsonObject(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return null;
+  }
+  return text.slice(start, end + 1);
+}
+class ConversationJudgeService {
+  async judge(input) {
+    const state = input.rollingState;
+    if (state.status === "dead") {
+      return {
+        primaryMood: "blocked",
+        moodConfidence: 1,
+        sessionState: "dead",
+        continuityReason: "This thread is permanently excluded from automation.",
+        toneGuidance: "Do not reply.",
+        styleCuesToMirror: [],
+        clichesToAvoid: [],
+        shouldAutoReply: false,
+        shouldCreateDraft: false,
+        shouldPauseThread: false,
+        handoverReason: state.pauseReason || "Thread is dead"
+      };
+    }
+    if (state.status === "paused") {
+      return {
+        primaryMood: state.rollingPrimaryMood || "paused",
+        moodConfidence: state.rollingMoodConfidence || 1,
+        sessionState: "paused",
+        continuityReason: "This thread is paused and can only be reactivated by an owner follow-up.",
+        toneGuidance: "Do not reply.",
+        styleCuesToMirror: [],
+        clichesToAvoid: [],
+        shouldAutoReply: false,
+        shouldCreateDraft: false,
+        shouldPauseThread: false,
+        handoverReason: state.pauseReason || "Thread is paused"
+      };
+    }
+    const now = Date.now();
+    const fallback = buildFallbackResult(input, now);
+    const ownerReplyWindow = getOwnerReplyWindowState(input, now);
+    if (!input.settings.moodDetection.enabled) {
+      return fallback;
+    }
+    const sensitivity = getSensitivityProfile(input.settings.moodDetection.sensitivity);
+    const systemPrompt = [
+      "You are a conversation judge for a WhatsApp auto-reply bot.",
+      "Return exactly one JSON object and nothing else.",
+      "The JSON must follow this contract:",
+      '{"primaryMood":"string","moodConfidence":0..1,"sessionState":"fresh_day|continuing|unresolved","continuityReason":"string","toneGuidance":"string","styleCuesToMirror":["..."],"clichesToAvoid":["..."],"shouldAutoReply":true|false,"shouldCreateDraft":true|false,"shouldPauseThread":true|false,"handoverReason":"optional string"}',
+      "Rules:",
+      "- Favor continuity. Only mark fresh_day when it genuinely feels like a new session.",
+      "- Use unresolved when uncertainty, emotional risk, or unresolved context makes auto-reply unsafe.",
+      "- A recent owner reply only blocks auto-reply during a short quiet window when the current incoming batch predates that owner reply.",
+      "- If the contact has sent a new message after the owner reply, treat it as a continuing thread and do not block just because owner history exists.",
+      "- No canned assistant phrasing in tone guidance.",
+      "- Style cues must be grounded in the provided style profile or message history.",
+      "- Avoid cliches and fake empathy.",
+      `Sensitivity mode: ${input.settings.moodDetection.sensitivity}. ${sensitivity.description}`
+    ].join("\n");
+    const userPrompt = [
+      `Current incoming batch:
+${input.currentIncomingBatch}`,
+      `Current incoming batch timestamp:
+${input.currentIncomingAt}`,
+      `Recent thread history:
+${input.recentThreadHistory.map((item) => `${item.role}: ${item.content}`).join("\n") || "None"}`,
+      `Owner reply history:
+${input.ownerReplyHistory.join("\n") || "None"}`,
+      `Rolling state:
+${JSON.stringify(input.rollingState, null, 2)}`,
+      `Style profile:
+${JSON.stringify({
+        vocabulary: input.styleProfile?.vocabulary || [],
+        bannedPhrases: input.styleProfile?.bannedPhrases || [],
+        patterns: input.styleProfile?.patterns || null,
+        sampleMessages: (input.styleProfile?.sampleMessages || []).slice(0, 5)
+      }, null, 2)}`
+    ].join("\n\n");
+    try {
+      const responseText = await generateModelText(systemPrompt, userPrompt);
+      const jsonText = extractJsonObject(responseText);
+      if (!jsonText) {
+        throw new Error("Judge response did not contain JSON");
+      }
+      const parsed = judgeSchema.parse(JSON.parse(jsonText));
+      return applyOwnerReplyGuard({
+        ...parsed,
+        styleCuesToMirror: normalizeTextList(parsed.styleCuesToMirror),
+        clichesToAvoid: normalizeTextList(parsed.clichesToAvoid)
+      }, ownerReplyWindow);
+    } catch (error) {
+      log("WARN", `[Judge] Falling back to heuristic judge: ${error}`);
+      return fallback;
+    }
+  }
+}
+const conversationJudgeService = new ConversationJudgeService();
 class OwnerInterceptService {
   // Map of chatId -> owner activity
   activeChats = /* @__PURE__ */ new Map();
@@ -3849,6 +4802,7 @@ class OwnerInterceptService {
    */
   onOwnerMessage(chatId, msg, mediaContext) {
     const existing = this.activeChats.get(chatId);
+    const contactId = chatId.replace("@c.us", "");
     log("INFO", `[OwnerIntercept] Owner messaged ${chatId}: "${msg.body.substring(0, 50)}..."${mediaContext ? " [with media]" : ""}`);
     this.activeChats.set(chatId, {
       ownerMessage: msg,
@@ -3859,7 +4813,7 @@ class OwnerInterceptService {
     });
     const messageToEmbed = mediaContext ? `${msg.body}
 [Media: ${mediaContext}]` : msg.body;
-    embedMessage(chatId, "owner", messageToEmbed).catch((err) => log("ERROR", `[OwnerIntercept] Failed to embed owner message: ${err}`));
+    embedMessage(contactId, "owner", messageToEmbed).catch((err) => log("ERROR", `[OwnerIntercept] Failed to embed owner message: ${err}`));
   }
   /**
    * Called when a customer message is queued. We track it here in case
@@ -3935,6 +4889,148 @@ class OwnerInterceptService {
   }
 }
 const ownerInterceptService = new OwnerInterceptService();
+const PAUSE_EXPIRY_MS = 10 * 24 * 60 * 60 * 1e3;
+function buildDefaultState(contactId) {
+  return {
+    contactId,
+    status: "active",
+    rollingMoodTrend: "unknown",
+    lastSessionState: "fresh_day"
+  };
+}
+function summarizeJudge(result) {
+  const reasons = [result.continuityReason, result.toneGuidance, result.handoverReason].filter(Boolean).join(" | ");
+  return [
+    `session=${result.sessionState}`,
+    `mood=${result.primaryMood} (${result.moodConfidence.toFixed(2)})`,
+    `auto=${result.shouldAutoReply}`,
+    `draft=${result.shouldCreateDraft}`,
+    `pause=${result.shouldPauseThread}`,
+    reasons
+  ].filter(Boolean).join("; ");
+}
+function classifyMoodPolarity(mood) {
+  const normalized = (mood || "").toLowerCase();
+  if (["angry", "frustrated", "sad", "anxious", "confused", "upset", "hurt"].includes(normalized)) {
+    return "negative";
+  }
+  if (["happy", "playful", "affectionate", "excited", "warm", "curious"].includes(normalized)) {
+    return "positive";
+  }
+  return "neutral";
+}
+function deriveMoodTrend(previousMood, nextMood) {
+  const previousPolarity = classifyMoodPolarity(previousMood);
+  const nextPolarity = classifyMoodPolarity(nextMood);
+  if (previousPolarity === "neutral" || nextPolarity === "neutral" || previousPolarity === nextPolarity) {
+    return "steady";
+  }
+  if (previousPolarity === "positive" && nextPolarity === "negative") {
+    return "escalating";
+  }
+  if (previousPolarity === "negative" && nextPolarity === "positive") {
+    return "de_escalating";
+  }
+  return "unknown";
+}
+class ThreadLifecycleService {
+  async getState(contactId) {
+    const state = await getThreadState(contactId) || buildDefaultState(contactId);
+    return await this.expirePausedStateIfNeeded(state);
+  }
+  async recordIncoming(contactId, timestamp = Date.now()) {
+    const state = await this.getState(contactId);
+    return await updateThreadState(contactId, {
+      ...state,
+      lastIncomingAt: timestamp
+    });
+  }
+  async recordOwnerOutgoing(contactId, timestamp = Date.now()) {
+    const state = await this.getState(contactId);
+    const updates = {
+      lastOwnerOutgoingAt: timestamp
+    };
+    if (state.status === "paused") {
+      updates.status = "active";
+      updates.pausedAt = void 0;
+      updates.pauseReason = void 0;
+      updates.lastSessionState = "continuing";
+      log("INFO", `[ThreadLifecycle] Reactivated paused thread for ${contactId} after owner follow-up`);
+    }
+    return await updateThreadState(contactId, updates);
+  }
+  async recordAutoReply(contactId, judgeResult, timestamp = Date.now()) {
+    const state = await this.getState(contactId);
+    return await updateThreadState(contactId, {
+      ...state,
+      status: state.status === "dead" ? "dead" : "active",
+      lastAutoReplyAt: timestamp,
+      lastJudgeSummary: summarizeJudge(judgeResult),
+      rollingPrimaryMood: judgeResult.primaryMood,
+      rollingMoodConfidence: judgeResult.moodConfidence,
+      rollingMoodTrend: deriveMoodTrend(state.rollingPrimaryMood, judgeResult.primaryMood),
+      lastSessionState: judgeResult.sessionState === "unresolved" ? "continuing" : judgeResult.sessionState
+    });
+  }
+  async updateJudgeSnapshot(contactId, judgeResult) {
+    const state = await this.getState(contactId);
+    return await updateThreadState(contactId, {
+      ...state,
+      lastJudgeSummary: summarizeJudge(judgeResult),
+      rollingPrimaryMood: judgeResult.primaryMood,
+      rollingMoodConfidence: judgeResult.moodConfidence,
+      rollingMoodTrend: deriveMoodTrend(state.rollingPrimaryMood, judgeResult.primaryMood),
+      lastSessionState: judgeResult.sessionState
+    });
+  }
+  async pauseThread(contactId, reason, judgeResult, timestamp = Date.now()) {
+    log("INFO", `[ThreadLifecycle] Pausing thread ${contactId}: ${reason}`);
+    return await updateThreadState(contactId, {
+      contactId,
+      status: "paused",
+      pausedAt: timestamp,
+      deadAt: void 0,
+      pauseReason: reason,
+      lastJudgeSummary: summarizeJudge(judgeResult),
+      rollingPrimaryMood: judgeResult.primaryMood,
+      rollingMoodConfidence: judgeResult.moodConfidence,
+      rollingMoodTrend: "steady",
+      lastSessionState: "paused"
+    });
+  }
+  async markDead(contactId, reason, timestamp = Date.now()) {
+    log("INFO", `[ThreadLifecycle] Marking thread ${contactId} as dead: ${reason}`);
+    return await updateThreadState(contactId, {
+      contactId,
+      status: "dead",
+      deadAt: timestamp,
+      pauseReason: reason,
+      lastJudgeSummary: reason,
+      lastSessionState: "dead"
+    });
+  }
+  getPauseExpiryMs() {
+    return PAUSE_EXPIRY_MS;
+  }
+  formatJudgeSummary(result) {
+    return summarizeJudge(result);
+  }
+  async expirePausedStateIfNeeded(state) {
+    if (state.status !== "paused" || !state.pausedAt) {
+      return state;
+    }
+    const ownerFollowedUp = !!state.lastOwnerOutgoingAt && state.lastOwnerOutgoingAt > state.pausedAt;
+    const pauseExpired = Date.now() - state.pausedAt >= PAUSE_EXPIRY_MS;
+    if (!ownerFollowedUp && pauseExpired) {
+      return await this.markDead(
+        state.contactId,
+        state.pauseReason || "Paused thread expired without owner follow-up"
+      );
+    }
+    return state;
+  }
+}
+const threadLifecycleService = new ThreadLifecycleService();
 const FEATURE_DEFAULTS = {
   personal: {
     smartQueue: { enabled: true, maxBatchSize: 10 },
@@ -4011,8 +5107,17 @@ class WhatsAppClient {
   status = "disconnected";
   qrCodeDataUrl = null;
   isRunning = false;
+  startPromise = null;
+  stopPromise = null;
+  needsClientReset = false;
+  connectionProbeId = 0;
+  unreadPollTimer = null;
+  connectedAtMs = 0;
+  seenMessageIds = /* @__PURE__ */ new Set();
+  seenMessageOrder = [];
   queueService;
   contactManagementService;
+  automatedOutgoingGuards = /* @__PURE__ */ new Map();
   constructor() {
     this.contactManagementService = ContactManagementService.getInstance();
     this.queueService = new SmartQueueService((channel, data) => this.broadcastToRenderer(channel, data));
@@ -4022,7 +5127,10 @@ class WhatsAppClient {
     const userDataPath = electron.app.getPath("userData");
     const authPath = path$1.join(userDataPath, ".wwebjs_auth");
     this.client = new whatsappWeb_js.Client({
-      authStrategy: new whatsappWeb_js.LocalAuth({ dataPath: authPath }),
+      authStrategy: new whatsappWeb_js.LocalAuth({
+        dataPath: authPath,
+        rmMaxRetries: 10
+      }),
       puppeteer: {
         headless: true,
         args: [
@@ -4046,10 +5154,8 @@ class WhatsAppClient {
       this.broadcastToRenderer(IPC_CHANNELS.ON_QR, this.qrCodeDataUrl);
     });
     this.client.on("ready", async () => {
-      log("INFO", "WhatsApp client is ready!");
-      this.status = "connected";
-      this.qrCodeDataUrl = null;
-      this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true);
+      this.connectionProbeId++;
+      this.markConnected("ready");
       try {
         const page = this.client.pupPage;
         if (page) {
@@ -4070,23 +5176,37 @@ class WhatsAppClient {
     });
     this.client.on("authenticated", () => {
       log("INFO", "WhatsApp authenticated successfully");
+      this.status = "connecting";
+      this.qrCodeDataUrl = null;
+      this.broadcastToRenderer(IPC_CHANNELS.ON_AUTHENTICATED, true);
+      void this.startConnectionProbe();
     });
     this.client.on("auth_failure", (msg) => {
       log("ERROR", `Authentication failed: ${msg}`);
+      this.isRunning = false;
       this.status = "disconnected";
+      this.needsClientReset = true;
+      this.connectionProbeId++;
     });
     this.client.on("disconnected", (reason) => {
       log("WARN", `WhatsApp disconnected: ${reason}`);
+      this.isRunning = false;
       this.status = "disconnected";
+      this.qrCodeDataUrl = null;
+      this.needsClientReset = true;
+      this.connectionProbeId++;
+      this.stopUnreadPolling();
       this.broadcastToRenderer(IPC_CHANNELS.ON_DISCONNECTED, reason);
     });
     this.client.on("message", async (msg) => {
       if (!this.isRunning) return;
+      if (!this.registerSeenMessage(msg.id._serialized)) return;
       await this.handleIncomingMessage(msg);
     });
     this.client.on("message_create", async (msg) => {
       if (!this.isRunning) return;
       if (msg.fromMe) {
+        this.registerSeenMessage(msg.id._serialized);
         await this.handleOwnerMessage(msg);
       }
     });
@@ -4103,11 +5223,18 @@ class WhatsAppClient {
    */
   async handleOwnerMessage(msg) {
     try {
+      const chatId = msg.to;
+      if (this.consumeAutomatedOutgoingGuard(chatId)) {
+        log("DEBUG", `[OwnerIntercept] Ignoring automated outgoing message for ${chatId}`);
+        return;
+      }
+      const contactId = this.normalizeContactId(chatId);
+      const ownerTimestamp = typeof msg.timestamp === "number" ? msg.timestamp * 1e3 : Date.now();
+      await threadLifecycleService.recordOwnerOutgoing(contactId, ownerTimestamp);
       const settings = await getSettings();
       const features = FEATURE_DEFAULTS[settings.edition || "personal"];
       if (!features.ownerInterception) return;
       if (settings.ownerIntercept?.enabled === false) return;
-      const chatId = msg.to;
       log("INFO", `[OwnerIntercept] Owner sent message to ${chatId}: "${msg.body.substring(0, 30)}..."`);
       let ownerMediaContext;
       if (msg.hasMedia) {
@@ -4165,9 +5292,6 @@ class WhatsAppClient {
     try {
       const settings = await getSettings();
       if (msg.fromMe) return;
-      if (settings.ignoreGroups && msg.from.includes("@g.us")) return;
-      if (settings.ignoreGroups && msg.from.includes("@g.us")) return;
-      if (settings.ignoreStatuses && msg.from.includes("@broadcast") && !msg.from.includes("@newsletter")) return;
       if (msg.from.includes("@newsletter")) return;
       const ignoredTypes = ["e2e_notification", "call_log", "protocol", "gp2", "notification_template", "ciphertext", "revoked"];
       if (ignoredTypes.includes(msg.type)) return;
@@ -4178,11 +5302,8 @@ class WhatsAppClient {
       } catch (e) {
         log("WARN", `Contact lookup failed: ${e}`);
       }
-      if (!this.shouldReply(msg, settings, contact)) {
-        return;
-      }
       let contactName = "Unknown";
-      let contactNumber = msg.from.replace("@c.us", "");
+      let contactNumber = this.normalizeContactId(msg.from);
       if (contact) {
         contactName = contact.name || contact.pushname || contact.number || contactNumber;
         contactNumber = contact.number || contactNumber;
@@ -4190,57 +5311,60 @@ class WhatsAppClient {
         const rawName = msg._data?.notifyName || msg._data?.pushname;
         contactName = rawName || contactNumber;
       }
+      const eligibility = this.evaluateReplyEligibility(msg, settings, contact);
+      if (!eligibility.shouldReply) {
+        if (eligibility.surfaceInUi) {
+          await this.recordSkippedDecision({
+            chatId: msg.from,
+            contactName,
+            contactNumber,
+            originalMessageId: msg.id._serialized,
+            query: this.describeIncomingQuery(msg),
+            reason: eligibility.reason || "Message skipped by inbound filter",
+            emitFeedEvent: true
+          });
+        }
+        return;
+      }
+      await analyticsService.trackMessage(
+        msg.id._serialized,
+        "received",
+        contactNumber,
+        contactName,
+        msg.body
+      );
       let multimodalContext = "";
+      const multimodalAttachments = [];
       if (msg.hasMedia) {
         try {
           const media = await msg.downloadMedia();
           if (media) {
             const mime = media.mimetype;
             if (settings.voiceEnabled && (mime.includes("audio") || mime.includes("ogg"))) {
-              log("INFO", "Processing Voice Note...");
-              const analysis = await analyzeMedia("audio", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[VOICE NOTE TRANSCRIPTION]: "${analysis}"`;
-                msg.body = `(Sent a Voice Note: "${analysis}")`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && msg.type === "sticker") {
-              log("INFO", "Processing Sticker (may be animated)...");
-              const analysis = await analyzeMedia("sticker", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[STICKER ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent a Sticker: ${analysis})` : `(Sent a Sticker: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && msg.type !== "sticker" && mime.includes("image")) {
-              log("INFO", "Processing Image...");
-              const analysis = await analyzeMedia("image", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[IMAGE ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent an Image: ${analysis})` : `(Sent an Image: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && mime.includes("video")) {
-              log("INFO", "Processing Video...");
-              const analysis = await analyzeMedia("video", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[VIDEO ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent a Video: ${analysis})` : `(Sent a Video: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
+              log("INFO", "Queued Voice Note for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("audio", media.data, mime));
+              multimodalContext = "[VOICE NOTE ATTACHMENT]";
+            } else if (settings.visionEnabled && msg.type === "sticker") {
+              log("INFO", "Queued Sticker for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("sticker", media.data, mime));
+              multimodalContext = "[STICKER ATTACHMENT]";
+            } else if (settings.visionEnabled && msg.type !== "sticker" && mime.includes("image")) {
+              log("INFO", "Queued Image for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("image", media.data, mime));
+              multimodalContext = "[IMAGE ATTACHMENT]";
+            } else if (settings.visionEnabled && mime.includes("video")) {
+              log("INFO", "Queued Video for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("video", media.data, mime));
+              multimodalContext = "[VIDEO ATTACHMENT]";
             }
           }
         } catch (mediaError) {
           log("ERROR", `Failed to download/process media: ${mediaError}`);
         }
       }
-      msg._multimodalContext = multimodalContext;
+      const bufferedMsg = msg;
+      bufferedMsg._multimodalContext = multimodalContext;
+      bufferedMsg._multimodalAttachments = multimodalAttachments;
       if (!this.queueService.hasPendingBuffer(msg.from)) {
         ownerInterceptService.clearChat(msg.from);
         log("DEBUG", `[OwnerIntercept] New conversation - cleared stale owner context for ${msg.from}`);
@@ -4260,7 +5384,7 @@ class WhatsAppClient {
   async syncContactFromMessage(msg) {
     try {
       let contactName = "Unknown";
-      let contactNumber = msg.from.replace("@c.us", "");
+      let contactNumber = this.normalizeContactId(msg.from);
       let isSaved = false;
       let contact;
       try {
@@ -4291,7 +5415,7 @@ class WhatsAppClient {
     if (messages.length === 0) return { status: "skipped" };
     const lastMsg = messages[messages.length - 1];
     if (!lastMsg) return { status: "skipped" };
-    const contactNumber = lastMsg.from.replace("@c.us", "");
+    const contactNumber = this.normalizeContactId(lastMsg.from);
     try {
       let chat;
       try {
@@ -4300,42 +5424,50 @@ class WhatsAppClient {
         log("ERROR", `Failed to get chat context: ${chatError}`);
         return { status: "failed", error: "Chat context unavailable" };
       }
-      const combinedQuery = messages.map((m) => m.body).join("\n");
-      const combinedMultimodal = messages.map((m) => m._multimodalContext).filter(Boolean).join("\n\n");
-      log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${combinedQuery.substring(0, 50)}..."`);
-      if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-        try {
-          await embedMessage(contactNumber, "user", combinedQuery, combinedMultimodal || void 0);
-        } catch (embedError) {
-          log("WARN", `Failed to embed user message: ${embedError}`);
-        }
-      }
+      const combinedQuery = messages.map((m) => m.body.trim()).filter(Boolean).join("\n");
+      const effectiveQuery = combinedQuery || "(Media-only message)";
+      const bufferedMessages = messages;
+      const combinedMultimodal = bufferedMessages.map((m) => m._multimodalContext).filter(Boolean).join("\n\n");
+      const combinedAttachments = bufferedMessages.flatMap((m) => m._multimodalAttachments || []);
+      const hasMultimodalAttachments = combinedAttachments.length > 0;
+      const judgeInput = combinedMultimodal ? combinedQuery ? `${combinedQuery}
+${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
+      const batchTimestamp = typeof lastMsg.timestamp === "number" ? lastMsg.timestamp * 1e3 : Date.now();
+      const existingThreadState = await threadLifecycleService.getState(contactNumber);
+      await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp);
+      log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`);
       let history = [];
+      let memoryHints = [];
+      const ownerReplyHistory = [];
       try {
         if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-          const semanticMemories = await recallMemory(contactNumber, combinedQuery, 5);
-          const recentMemories = await getRecentHistory(contactNumber, 5);
-          const seenTexts = /* @__PURE__ */ new Set();
-          const mergedHistory = [];
-          for (const mem of semanticMemories) {
-            if (!seenTexts.has(mem.text)) {
-              seenTexts.add(mem.text);
-              const role = mem.role === "assistant" ? "model" : "user";
-              const content = mem.mediaContext ? `${mem.text}
-[Media: ${mem.mediaContext}]` : mem.text;
-              mergedHistory.push({ role, content });
-            }
-          }
+          const semanticQuery = combinedQuery || combinedMultimodal || effectiveQuery;
+          const [semanticMemories, recentMemoriesRaw] = await Promise.all([
+            recallMemory(contactNumber, semanticQuery, 5),
+            getRecentHistory(contactNumber, 8)
+          ]);
+          const recentMemories = recentMemoriesRaw.filter((mem) => !(mem.role === "user" && mem.text === effectiveQuery)).sort((a, b) => a.timestamp - b.timestamp);
           for (const mem of recentMemories) {
-            if (!seenTexts.has(mem.text)) {
-              seenTexts.add(mem.text);
-              const role = mem.role === "assistant" ? "model" : "user";
-              const content = mem.mediaContext ? `${mem.text}
+            const content = mem.mediaContext ? `${mem.text}
 [Media: ${mem.mediaContext}]` : mem.text;
-              mergedHistory.push({ role, content });
+            if (mem.role === "owner") {
+              ownerReplyHistory.push(content);
+              continue;
             }
+            history.push({
+              role: mem.role === "assistant" ? "model" : "user",
+              content
+            });
           }
-          history = mergedHistory;
+          const recentMemoryKeys = new Set(
+            recentMemories.map((mem) => `${mem.role}:${mem.text}:${mem.mediaContext}`)
+          );
+          memoryHints = semanticMemories.filter((mem) => !recentMemoryKeys.has(`${mem.role}:${mem.text}:${mem.mediaContext}`)).sort((a, b) => b.relevance - a.relevance).slice(0, 4).map((mem) => {
+            const prefix = mem.role === "assistant" ? "Earlier owner reply" : mem.role === "owner" ? "Earlier manual owner message" : "Earlier contact message";
+            const content = mem.mediaContext ? `${mem.text}
+[Media: ${mem.mediaContext}]` : mem.text;
+            return `${prefix}: ${content}`;
+          });
           log("DEBUG", `[Memory] Retrieved ${semanticMemories.length} semantic + ${recentMemories.length} recent memories for ${contactName}`);
         } else {
           const fetchedMessages = await chat.fetchMessages({ limit: 30 });
@@ -4345,93 +5477,160 @@ class WhatsAppClient {
             const role = m.fromMe ? "model" : "user";
             const content = context ? `${m.body}
 [Context: ${context}]` : m.body;
-            return { role, content };
+            const timestamp = typeof m.timestamp === "number" ? m.timestamp * 1e3 : 0;
+            return { role, content, timestamp };
           });
-          history = await Promise.all(historyPromises);
+          history = (await Promise.all(historyPromises)).sort((a, b) => a.timestamp - b.timestamp).map(({ role, content }) => ({ role, content }));
         }
       } catch (histError) {
         log("WARN", `Failed to fetch history: ${histError}`);
       }
-      let collaborativePrompt = "";
-      let isCollaborativeMode = false;
       const ownerContext = ownerInterceptService.getOwnerContext(contactNumber + "@c.us");
       if (ownerContext && settings.ownerIntercept?.enabled !== false) {
-        isCollaborativeMode = true;
-        log("INFO", `[OwnerIntercept] Collaborative mode active - owner said: "${ownerContext.ownerMessage.substring(0, 50)}..."${ownerContext.ownerMediaContext ? " [with media]" : ""}`);
-        const ownerFullMessage = ownerContext.ownerMediaContext ? `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}
-${ownerContext.ownerMediaContext}` : `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}`;
-        history.push({
-          role: "model",
-          content: ownerFullMessage
-        });
-        const mediaNote = ownerContext.ownerMediaContext ? `
-The owner also sent media: ${ownerContext.ownerMediaContext}` : "";
-        collaborativePrompt = `
-
-=== COLLABORATIVE MODE ACTIVE ===
-The business owner has just replied to this customer with: "${ownerContext.ownerMessage}"${mediaNote}
-
-Your job is to decide:
-1. If the owner's reply FULLY addresses the customer's question(s), respond ONLY with: [NO_REPLY_NEEDED]
-2. If you can add VALUE (e.g., answer an unanswered question, provide pricing, clarify something), write a brief follow-up message.
-3. If writing a follow-up, start with [REPLY_MODE: PLAIN] or [REPLY_MODE: QUOTE] to indicate whether to send as a plain message or quote a specific customer message.
-
-DO NOT repeat what the owner said. DO NOT be redundant. Be brief and additive.
-If in doubt, choose [NO_REPLY_NEEDED].
-=================================
-
-`;
+        const ownerFullMessage = ownerContext.ownerMediaContext ? `${ownerContext.ownerMessage}
+${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
+        ownerReplyHistory.unshift(ownerFullMessage);
+      }
+      if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
+        try {
+          await embedMessage(contactNumber, "user", effectiveQuery, combinedMultimodal || void 0);
+        } catch (embedError) {
+          log("WARN", `Failed to embed user message: ${embedError}`);
+        }
       }
       let styleContext;
       if (features.styleLearning) {
         styleContext = await styleProfileService.getStyleForChat(contactNumber);
       }
-      let reply;
-      try {
-        const effectivePrompt = collaborativePrompt + settings.systemPrompt;
-        reply = await generateAIReply(combinedQuery, effectivePrompt, history, combinedMultimodal, styleContext);
-      } catch (aiError) {
-        const errorStr = String(aiError);
-        log("ERROR", `AI Gen Failed: ${errorStr}`);
-        return { status: "failed", error: errorStr.includes("402") ? "License Expired" : "AI Service Error" };
-      }
-      if (isCollaborativeMode) {
+      const judgeResult = await conversationJudgeService.judge({
+        currentIncomingBatch: judgeInput,
+        currentIncomingAt: batchTimestamp,
+        recentThreadHistory: history,
+        ownerReplyHistory,
+        rollingState: existingThreadState,
+        styleProfile: styleContext,
+        settings
+      });
+      await threadLifecycleService.updateJudgeSnapshot(contactNumber, judgeResult);
+      if (ownerContext) {
         ownerInterceptService.clearChat(contactNumber + "@c.us");
       }
-      if (!reply) {
-        log("WARN", "No reply generated by AI (Empty response)");
-        return { status: "skipped", error: "Empty AI Response" };
-      }
-      if (reply.text.includes("[NO_REPLY_NEEDED]")) {
-        log("INFO", `[OwnerIntercept] AI decided owner's reply was sufficient - staying silent`);
-        return { status: "skipped", error: "Owner handled it" };
-      }
-      let replyMode = "plain";
-      if (reply.text.includes("[REPLY_MODE: QUOTE]")) {
-        replyMode = "quote";
-        reply.text = reply.text.replace("[REPLY_MODE: QUOTE]", "").trim();
-      } else if (reply.text.includes("[REPLY_MODE: PLAIN]")) {
-        reply.text = reply.text.replace("[REPLY_MODE: PLAIN]", "").trim();
-      }
-      const handoverRequested = settings.humanHandoverEnabled && messages.some(
-        (m) => this.detectHandoverRequest(m.body)
-      );
-      if (handoverRequested) {
-        log("INFO", `Human handover requested by ${contactName} - Force creating draft`);
-      }
-      if (settings.draftMode || handoverRequested) {
-        const draft = {
-          id: `draft_${Date.now()}`,
+      if (judgeResult.sessionState === "dead") {
+        await this.recordSkippedDecision({
           chatId: chat.id._serialized,
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          // Link to newest message
-          query: combinedQuery,
-          // Store the FULL aggregated query
+          query: effectiveQuery,
+          reason: judgeResult.handoverReason || "Dead thread blocked automation",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: true,
+          handoverReason: judgeResult.handoverReason
+        });
+        return { status: "skipped", error: judgeResult.handoverReason || "Dead thread blocked automation" };
+      }
+      if (judgeResult.sessionState === "paused") {
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: effectiveQuery,
+          reason: judgeResult.handoverReason || "Paused thread blocked automation",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: true,
+          handoverReason: judgeResult.handoverReason
+        });
+        return { status: "skipped", error: judgeResult.handoverReason || "Paused thread blocked automation" };
+      }
+      const shouldPauseThread = judgeResult.shouldPauseThread;
+      const shouldCreateDraft = judgeResult.shouldCreateDraft || settings.draftMode;
+      if (!judgeResult.shouldAutoReply && !shouldCreateDraft) {
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: effectiveQuery,
+          reason: judgeResult.handoverReason || "Judge blocked auto-reply",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: judgeResult.shouldPauseThread,
+          handoverReason: judgeResult.handoverReason
+        });
+        return { status: "skipped", error: judgeResult.handoverReason || "Judge blocked auto-reply" };
+      }
+      const reply = await generateAIReply({
+        userMessage: combinedQuery,
+        systemPrompt: settings.systemPrompt,
+        history,
+        memoryHints,
+        multimodalContext: combinedMultimodal,
+        multimodalAttachments: combinedAttachments,
+        styleContext,
+        contactId: contactNumber,
+        contactName,
+        judgeResult,
+        threadState: existingThreadState,
+        ownerReplyHistory,
+        deliveryMode: shouldCreateDraft ? "draft" : "auto_reply"
+      });
+      if (!reply) {
+        log("WARN", "No reply generated by AI (Empty response)");
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: effectiveQuery,
+          reason: "Empty AI Response",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status
+        });
+        return { status: "skipped", error: "Empty AI Response" };
+      }
+      const mediaMemoryToPersist = reply.mediaMemory?.trim() || (hasMultimodalAttachments ? combinedAttachments.length === 1 ? "person sent a media attachment." : "person sent multiple media attachments." : "");
+      if (mediaMemoryToPersist) {
+        try {
+          if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+            await embedMessage(contactNumber, "user", effectiveQuery, mediaMemoryToPersist);
+          }
+          await Promise.all(
+            bufferedMessages.filter((message) => (message._multimodalAttachments || []).length > 0).map((message) => saveMessageContext(message.id._serialized, mediaMemoryToPersist))
+          );
+        } catch (memoryError) {
+          log("WARN", `Failed to persist multimodal memory: ${memoryError}`);
+        }
+      }
+      if (shouldPauseThread) {
+        await threadLifecycleService.pauseThread(
+          contactNumber,
+          judgeResult.handoverReason || judgeResult.continuityReason,
+          judgeResult
+        );
+      }
+      if (shouldCreateDraft) {
+        const postJudgeState = await threadLifecycleService.getState(contactNumber);
+        const draft = {
+          id: `draft_${Date.now()}`,
+          status: "draft",
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: effectiveQuery,
           proposedReply: reply.text,
           sentiment: reply.sentiment,
-          isHandover: handoverRequested || false,
+          isHandover: shouldPauseThread || false,
+          handoverReason: judgeResult.handoverReason,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: postJudgeState.status,
           createdAt: Date.now()
         };
         try {
@@ -4445,8 +5644,20 @@ If in doubt, choose [NO_REPLY_NEEDED].
         }
       }
       try {
-        const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, isCollaborativeMode ? replyMode : "quote");
+        const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, "quote");
         if (!wasSent) {
+          await this.recordSkippedDecision({
+            chatId: chat.id._serialized,
+            contactName,
+            contactNumber,
+            originalMessageId: lastMsg.id._serialized,
+            query: effectiveQuery,
+            proposedReply: reply.text,
+            reason: "Owner intercepted during send",
+            messageCount: messages.length,
+            judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+            threadStatusAtCreation: existingThreadState.status
+          });
           return { status: "skipped", error: "Owner intercepted during send" };
         }
         const now = /* @__PURE__ */ new Date();
@@ -4455,7 +5666,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
           id: `activity_${Date.now()}`,
           contact: contactName,
           time: timeStr,
-          query: combinedQuery,
+          query: effectiveQuery,
           response: reply.text,
           timestamp: Date.now()
         });
@@ -4466,6 +5677,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
             log("WARN", `Failed to embed bot reply: ${embedError}`);
           }
         }
+        await threadLifecycleService.recordAutoReply(contactNumber, judgeResult);
         return { status: "sent", reply: reply.text };
       } catch (sendError) {
         log("ERROR", `Failed to send reply: ${sendError}`);
@@ -4476,36 +5688,146 @@ If in doubt, choose [NO_REPLY_NEEDED].
       return { status: "failed", error: String(error) };
     }
   }
-  shouldReply(msg, settings, contact) {
-    if (msg.fromMe) return false;
-    const senderNumber = msg.from.replace("@c.us", "");
-    if (settings.blacklist.includes(msg.from) || settings.blacklist.includes(senderNumber)) {
-      log("DEBUG", `Blocked by blacklist: ${msg.from}`);
-      return false;
+  describeIncomingQuery(msg) {
+    const text = msg.body?.trim();
+    if (text) return text;
+    return `[${msg.type}]`;
+  }
+  async enqueueApprovalItem(item) {
+    await addDraft(item);
+    this.broadcastToRenderer(IPC_CHANNELS.ON_NEW_DRAFT, item);
+  }
+  async recordSkippedDecision({
+    chatId,
+    contactName,
+    contactNumber,
+    originalMessageId,
+    query,
+    reason,
+    messageCount = 1,
+    proposedReply = "",
+    judgeSummary,
+    threadStatusAtCreation,
+    isHandover,
+    handoverReason,
+    emitFeedEvent = false
+  }) {
+    const timestamp = Date.now();
+    const approvalItem = {
+      id: `skipped_${originalMessageId}_${timestamp}`,
+      status: "skipped",
+      chatId,
+      contactName,
+      contactNumber,
+      originalMessageId,
+      query,
+      proposedReply,
+      sentiment: "medium",
+      skipReason: reason,
+      isHandover,
+      handoverReason,
+      judgeSummary,
+      threadStatusAtCreation,
+      createdAt: timestamp
+    };
+    try {
+      await this.enqueueApprovalItem(approvalItem);
+    } catch (dbError) {
+      log("ERROR", `Failed to persist skipped approval item: ${dbError}`);
     }
-    if (settings.whitelist.includes(msg.from) || settings.whitelist.includes(senderNumber)) {
-      log("DEBUG", `Allowed by whitelist: ${msg.from}`);
-      return true;
+    if (emitFeedEvent) {
+      const event = {
+        contactId: chatId,
+        contactName,
+        messageCount,
+        aggregatedPrompt: query,
+        costSaved: 0,
+        timestamp,
+        status: "skipped",
+        error: reason
+      };
+      this.broadcastToRenderer(IPC_CHANNELS.ON_QUEUE_PROCESSED, event);
     }
+  }
+  evaluateReplyEligibility(msg, settings, contact) {
+    if (msg.fromMe) return { shouldReply: false, reason: "Outgoing message ignored", surfaceInUi: false };
     if (settings.ignoreGroups && msg.from.includes("@g.us")) {
-      return false;
+      return { shouldReply: false, reason: "Group message skipped by settings", surfaceInUi: false };
     }
     if (settings.ignoreStatuses && msg.from.includes("@broadcast")) {
-      return false;
+      return { shouldReply: false, reason: "Broadcast/status message skipped by settings", surfaceInUi: false };
+    }
+    if (this.isContactInList(settings.blacklist, msg, contact)) {
+      log("DEBUG", `Blocked by blacklist: ${msg.from}`);
+      return { shouldReply: false, reason: "Blocked by blacklist", surfaceInUi: true };
+    }
+    const whitelistEnabled = settings.whitelist.length > 0;
+    const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact);
+    if (whitelistEnabled) {
+      if (!isWhitelisted) {
+        log("DEBUG", `Blocked by whitelist-only mode: ${msg.from}`);
+        return { shouldReply: false, reason: "Blocked by whitelist-only mode", surfaceInUi: true };
+      }
+      log("DEBUG", `Allowed by whitelist: ${msg.from}`);
+      return { shouldReply: true };
     }
     if (settings.unsavedContactsOnly) {
       const isSaved = contact?.isMyContact || contact?.name && contact?.name !== contact?.number;
       if (isSaved) {
         log("DEBUG", `Skipping message from saved contact: ${contact?.name || msg.from}`);
-        return false;
+        return { shouldReply: false, reason: "Saved contact skipped by unsaved-only mode", surfaceInUi: true };
       }
     }
-    return true;
+    return { shouldReply: true };
   }
-  detectHandoverRequest(text) {
-    const keywords = ["human", "speak to a person", "real person", "agent", "support", "help me", "customer service"];
-    const lowerText = text.toLowerCase();
-    return keywords.some((kw) => lowerText.includes(kw));
+  isContactInList(list, msg, contact) {
+    if (list.length === 0) return false;
+    const comparableIds = this.getComparableContactIds(msg, contact);
+    return list.some((entry) => comparableIds.has(this.normalizeContactToken(entry)));
+  }
+  getComparableContactIds(msg, contact) {
+    const comparableIds = /* @__PURE__ */ new Set();
+    comparableIds.add(this.normalizeContactToken(msg.from));
+    comparableIds.add(this.normalizeContactToken(this.normalizeContactId(msg.from)));
+    if (contact?.number) {
+      comparableIds.add(this.normalizeContactToken(contact.number));
+    }
+    return comparableIds;
+  }
+  normalizeContactToken(value) {
+    const trimmed = value.trim().replace(/[\s+]/g, "").toLowerCase();
+    const atIndex = trimmed.indexOf("@");
+    if (atIndex === -1) {
+      return trimmed;
+    }
+    return trimmed.slice(0, atIndex);
+  }
+  normalizeContactId(chatId) {
+    return this.normalizeContactToken(chatId);
+  }
+  markAutomatedOutgoing(chatId) {
+    const existing = this.automatedOutgoingGuards.get(chatId);
+    this.automatedOutgoingGuards.set(chatId, {
+      count: (existing?.count || 0) + 1,
+      expiresAt: Date.now() + 5e3
+    });
+  }
+  consumeAutomatedOutgoingGuard(chatId) {
+    const existing = this.automatedOutgoingGuards.get(chatId);
+    if (!existing) return false;
+    if (existing.expiresAt < Date.now()) {
+      this.automatedOutgoingGuards.delete(chatId);
+      return false;
+    }
+    if (existing.count <= 1) {
+      this.automatedOutgoingGuards.delete(chatId);
+    } else {
+      this.automatedOutgoingGuards.set(chatId, {
+        count: existing.count - 1,
+        expiresAt: existing.expiresAt
+      });
+    }
+    return true;
   }
   async sendReplyWithSafeMode(msg, text, settings, replyMode = "quote") {
     const chat = await msg.getChat();
@@ -4529,21 +5851,28 @@ If in doubt, choose [NO_REPLY_NEEDED].
           return false;
         }
       }
+      let sentMsg;
       if (i === 0 && replyMode === "quote") {
-        await msg.reply(messageText);
+        this.markAutomatedOutgoing(chatId);
+        sentMsg = await msg.reply(messageText);
       } else {
-        await chat.sendMessage(messageText);
+        this.markAutomatedOutgoing(chatId);
+        sentMsg = await chat.sendMessage(messageText);
       }
       log("INFO", `Sent reply ${i + 1}/${messages.length}`);
-    }
-    try {
-      await incrementStats({
-        messagesSent: messages.length,
-        timeSavedMinutes: 1
-        // Assume 1 min saved per reply
-      });
-    } catch (statsError) {
-      log("ERROR", `Failed to update stats: ${statsError}`);
+      try {
+        await analyticsService.trackMessage(
+          sentMsg.id._serialized,
+          "sent",
+          this.normalizeContactId(chatId),
+          void 0,
+          messageText,
+          true,
+          messageText
+        );
+      } catch (statsError) {
+        log("ERROR", `Failed to update stats: ${statsError}`);
+      }
     }
     return true;
   }
@@ -4579,28 +5908,30 @@ If in doubt, choose [NO_REPLY_NEEDED].
   }
   // ============ Public API ============
   async start() {
-    if (!this.client) {
-      this.initClient();
+    if (this.startPromise) {
+      return this.startPromise;
     }
-    log("INFO", "Starting WhatsApp client...");
-    log("INFO", "Launching Chromium browser (this may take 30-60 seconds on first run)...");
-    this.status = "connecting";
+    if (this.status !== "disconnected" && this.status !== "error") {
+      log("DEBUG", `Start requested while WhatsApp client is already ${this.status}`);
+      return;
+    }
+    this.startPromise = this.doStart();
     try {
-      await this.client?.initialize();
-      this.isRunning = true;
-      log("INFO", "WhatsApp client initialized successfully");
-    } catch (error) {
-      log("ERROR", `Failed to initialize WhatsApp client: ${error}`);
-      this.status = "disconnected";
-      throw error;
+      await this.startPromise;
+    } finally {
+      this.startPromise = null;
     }
   }
   async stop() {
-    log("INFO", "Stopping WhatsApp client...");
-    this.isRunning = false;
-    await this.client?.destroy();
-    this.client = null;
-    this.status = "disconnected";
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    this.stopPromise = this.doStop();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
   }
   getStatus() {
     return this.status;
@@ -4619,7 +5950,16 @@ If in doubt, choose [NO_REPLY_NEEDED].
     const drafts = await getDrafts();
     const draft = drafts.find((d) => d.id === draftId);
     if (!draft || !this.client) return false;
+    if (draft.status !== "draft") {
+      log("WARN", `Approval item ${draftId} is skipped and cannot be sent`);
+      return false;
+    }
     try {
+      const threadState = await threadLifecycleService.getState(draft.contactNumber);
+      if (threadState.status === "dead") {
+        log("WARN", `Draft ${draftId} belongs to dead thread ${draft.contactNumber}; blocking send`);
+        return false;
+      }
       const text = editedText || draft.proposedReply;
       let chat;
       try {
@@ -4630,10 +5970,11 @@ If in doubt, choose [NO_REPLY_NEEDED].
         return false;
       }
       await chat.sendMessage(text);
+      await threadLifecycleService.recordOwnerOutgoing(draft.contactNumber, Date.now());
       try {
         const settings = await getSettings();
         if (settings.conversationMemory?.enabled !== false) {
-          await embedMessage(draft.contactNumber, "assistant", text);
+          await embedMessage(draft.contactNumber, "owner", text);
         }
       } catch (embedError) {
         log("WARN", `Failed to embed draft reply: ${embedError}`);
@@ -4689,8 +6030,13 @@ If in doubt, choose [NO_REPLY_NEEDED].
   async editDraft(draftId, newText) {
     try {
       const drafts = await getDrafts();
-      if (!drafts.find((d) => d.id === draftId)) {
+      const draft = drafts.find((d) => d.id === draftId);
+      if (!draft) {
         log("WARN", `Draft ${draftId} not found for editing`);
+        return false;
+      }
+      if (draft.status !== "draft") {
+        log("WARN", `Approval item ${draftId} is skipped and cannot be edited`);
         return false;
       }
       await updateDraft(draftId, { proposedReply: newText });
@@ -4700,12 +6046,188 @@ If in doubt, choose [NO_REPLY_NEEDED].
       return false;
     }
   }
+  async doStart() {
+    if (this.stopPromise) {
+      await this.stopPromise;
+    }
+    if (!this.client || this.needsClientReset) {
+      await this.recreateClient();
+    }
+    log("INFO", "Starting WhatsApp client...");
+    log("INFO", "Launching Chromium browser (this may take 30-60 seconds on first run)...");
+    this.status = "connecting";
+    this.qrCodeDataUrl = null;
+    this.connectionProbeId++;
+    try {
+      await this.client?.initialize();
+      this.isRunning = true;
+      this.needsClientReset = false;
+      log("INFO", "WhatsApp client initialized successfully");
+    } catch (error) {
+      this.isRunning = false;
+      this.status = "disconnected";
+      this.needsClientReset = true;
+      log("ERROR", `Failed to initialize WhatsApp client: ${error}`);
+      throw error;
+    }
+  }
+  async doStop() {
+    log("INFO", "Stopping WhatsApp client...");
+    this.isRunning = false;
+    this.status = "disconnected";
+    this.qrCodeDataUrl = null;
+    this.needsClientReset = false;
+    this.connectionProbeId++;
+    this.stopUnreadPolling();
+    if (!this.client) {
+      return;
+    }
+    this.client.removeAllListeners();
+    try {
+      await this.client.destroy();
+    } catch (error) {
+      log("WARN", `Failed to destroy WhatsApp client cleanly: ${error}`);
+    } finally {
+      this.client = null;
+    }
+  }
+  async recreateClient() {
+    if (this.client) {
+      this.client.removeAllListeners();
+      try {
+        await this.client.destroy();
+      } catch (error) {
+        log("WARN", `Failed to reset previous WhatsApp client cleanly: ${error}`);
+      }
+    }
+    this.client = null;
+    this.needsClientReset = false;
+    this.initClient();
+  }
+  async startConnectionProbe() {
+    const probeId = ++this.connectionProbeId;
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      if (probeId !== this.connectionProbeId || !this.client || this.status === "disconnected") {
+        return;
+      }
+      try {
+        const state = await this.client.getState().catch(() => null);
+        if (state === "CONNECTED") {
+          log("INFO", `WhatsApp connection probe succeeded via state=${state}`);
+          this.markConnected("probe");
+          return;
+        }
+        if (state) {
+          log("DEBUG", `WhatsApp connection probe attempt ${attempt}: state=${state}`);
+        }
+        if (attempt >= 3) {
+          const contacts = await this.client.getContacts().catch(() => null);
+          if (contacts) {
+            log("INFO", `WhatsApp connection probe succeeded via contacts (${contacts.length})`);
+            this.markConnected("probe");
+            return;
+          }
+        }
+      } catch (error) {
+        log("DEBUG", `WhatsApp connection probe attempt ${attempt} failed: ${error}`);
+      }
+      await this.sleep(2e3);
+    }
+    if (probeId === this.connectionProbeId && this.status === "connecting") {
+      log("WARN", "WhatsApp authenticated but readiness probe did not complete; keeping UI in connecting state");
+    }
+  }
+  markConnected(source) {
+    if (this.status === "connected") {
+      return;
+    }
+    log("INFO", source === "ready" ? "WhatsApp client is ready!" : "WhatsApp client marked connected via fallback probe");
+    this.status = "connected";
+    this.connectedAtMs = Date.now();
+    this.qrCodeDataUrl = null;
+    this.startUnreadPolling();
+    this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true);
+  }
+  startUnreadPolling() {
+    if (this.unreadPollTimer) {
+      return;
+    }
+    this.unreadPollTimer = setInterval(() => {
+      void this.pollUnreadMessages();
+    }, 4e3);
+  }
+  stopUnreadPolling() {
+    if (this.unreadPollTimer) {
+      clearInterval(this.unreadPollTimer);
+      this.unreadPollTimer = null;
+    }
+  }
+  async pollUnreadMessages() {
+    if (!this.client || !this.isRunning || this.status !== "connected") {
+      return;
+    }
+    try {
+      const settings = await getSettings();
+      const shouldReplyToUnreadBacklog = settings.replyToUnreadBacklog === true;
+      const chats = await this.client.getChats();
+      const unreadChats = chats.filter((chat) => {
+        if (!chat || !chat.id?._serialized) return false;
+        if (chat.id._serialized.includes("@g.us")) return false;
+        return (chat.unreadCount || 0) > 0;
+      });
+      for (const chat of unreadChats) {
+        const unreadCount = Math.max(1, Math.min(chat.unreadCount || 1, 10));
+        const messages = await chat.fetchMessages({ limit: unreadCount + 5 });
+        const unreadMessages = messages.filter((msg) => !msg.fromMe).slice(-unreadCount);
+        const eligibleMessages = unreadMessages.filter(
+          (msg) => shouldReplyToUnreadBacklog || this.isUnreadFallbackMessageEligible(msg)
+        );
+        for (const msg of eligibleMessages) {
+          if (!this.registerSeenMessage(msg.id._serialized)) {
+            continue;
+          }
+          log("DEBUG", `Fallback unread poll captured message ${msg.id._serialized}`);
+          await this.handleIncomingMessage(msg);
+        }
+      }
+    } catch (error) {
+      log("DEBUG", `Unread polling failed: ${error}`);
+    }
+  }
+  isUnreadFallbackMessageEligible(msg) {
+    const messageTimestampMs = typeof msg.timestamp === "number" ? msg.timestamp * 1e3 : 0;
+    if (!messageTimestampMs || !this.connectedAtMs) {
+      return false;
+    }
+    return messageTimestampMs >= this.connectedAtMs;
+  }
+  registerSeenMessage(messageId) {
+    if (!messageId) {
+      return false;
+    }
+    if (this.seenMessageIds.has(messageId)) {
+      return false;
+    }
+    this.seenMessageIds.add(messageId);
+    this.seenMessageOrder.push(messageId);
+    if (this.seenMessageOrder.length > 2e3) {
+      const oldest = this.seenMessageOrder.shift();
+      if (oldest) {
+        this.seenMessageIds.delete(oldest);
+      }
+    }
+    return true;
+  }
 }
 dotenv.config({ path: path$1.resolve(process.cwd(), ".env.local") });
 exports.mainWindow = null;
 let tray = null;
 exports.whatsappClient = null;
 let isQuitting = false;
+const hasSingleInstanceLock = electron.app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  electron.app.quit();
+}
 function createWindow() {
   exports.mainWindow = new electron.BrowserWindow({
     width: 1200,
@@ -4732,13 +6254,18 @@ function createWindow() {
     electron.shell.openExternal(details.url);
     return { action: "deny" };
   });
+  analyticsService.setBroadcast((channel, data) => {
+    if (exports.mainWindow && !exports.mainWindow.isDestroyed()) {
+      exports.mainWindow.webContents.send(channel, data);
+    }
+  });
   if (is.dev && process.env["ELECTRON_RENDERER_URL"]) {
     exports.mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"]);
   } else {
     exports.mainWindow.loadFile(path$1.join(__dirname, "../renderer/index.html"));
   }
   exports.mainWindow.on("close", (e) => {
-    if (!isQuitting) {
+    if (!is.dev && !isQuitting) {
       e.preventDefault();
       exports.mainWindow?.hide();
     }
@@ -4778,7 +6305,9 @@ electron.app.whenReady().then(async () => {
   registerIpcHandlers(exports.whatsappClient);
   log("INFO", "IPC handlers registered (v2 with Catalog)");
   createWindow();
-  createTray();
+  if (!is.dev) {
+    createTray();
+  }
   try {
     log("INFO", "Auto-starting WhatsApp client...");
     await exports.whatsappClient.start();
@@ -4789,6 +6318,14 @@ electron.app.whenReady().then(async () => {
     if (electron.BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
+electron.app.on("second-instance", () => {
+  if (!exports.mainWindow) return;
+  if (exports.mainWindow.isMinimized()) {
+    exports.mainWindow.restore();
+  }
+  exports.mainWindow.show();
+  exports.mainWindow.focus();
+});
 electron.app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     electron.app.quit();
@@ -4796,6 +6333,8 @@ electron.app.on("window-all-closed", () => {
 });
 electron.app.on("before-quit", async () => {
   log("INFO", "Application quitting, cleaning up...");
+  tray?.destroy();
+  tray = null;
   if (exports.whatsappClient) {
     try {
       await exports.whatsappClient.stop();

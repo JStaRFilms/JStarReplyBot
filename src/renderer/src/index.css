@@ -91,3 +91,18 @@ body:not(.dark),
 .animate-scan {
   animation: scan 2.5s ease-in-out infinite;
 }
+
+/* Settings page shared input */
+.settings-input {
+  @apply w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all text-slate-900 dark:text-slate-100;
+}
+
+/* Fade-in animation */
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.3s ease-out;
+}

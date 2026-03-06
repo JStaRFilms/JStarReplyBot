@@ -1,8 +1,10 @@
 // Export all services for easy import
 export { moodDetectionService } from './mood-detection.service'
 export { analyticsService } from './analytics.service'
+export { conversationJudgeService } from './conversation-judge.service'
 export { personalContextService } from './personal-context.service'
 export { ContactManagementService } from './contact-management.service'
+export { threadLifecycleService } from './thread-lifecycle.service'
 
 // Export types
 export type {

@@ -3,6 +3,7 @@ const electron = require("electron");
 const zod = require("zod");
 zod.z.object({
   draftMode: zod.z.boolean().default(true),
+  replyToUnreadBacklog: zod.z.boolean().default(false),
   ignoreGroups: zod.z.boolean().default(true),
   ignoreStatuses: zod.z.boolean().default(true),
   unsavedContactsOnly: zod.z.boolean().default(false),
@@ -10,9 +11,13 @@ zod.z.object({
   safeModeEnabled: zod.z.boolean().default(true),
   minDelay: zod.z.number().min(3).max(30).default(5),
   maxDelay: zod.z.number().min(5).max(60).default(15),
-  systemPrompt: zod.z.string().default(
-    "You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly."
-  ),
+  // Identity & Persona
+  identity: zod.z.object({
+    mode: zod.z.enum(["me", "assistant"]).default("assistant"),
+    customInstructions: zod.z.string().default("")
+  }).default({}),
+  // Legacy (Deprecated in favor of identity.customInstructions)
+  systemPrompt: zod.z.string().default(""),
   licenseKey: zod.z.string().optional(),
   blacklist: zod.z.array(zod.z.string()).default([]),
   whitelist: zod.z.array(zod.z.string()).default([]),
@@ -30,6 +35,7 @@ zod.z.object({
   // New Features
   voiceEnabled: zod.z.boolean().default(false),
   visionEnabled: zod.z.boolean().default(false),
+  // Personas (Legacy - to be removed)
   personas: zod.z.array(zod.z.object({
     id: zod.z.string(),
     name: zod.z.string(),
@@ -71,8 +77,7 @@ zod.z.object({
   })).default([]),
   moodDetection: zod.z.object({
     enabled: zod.z.boolean().default(true),
-    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium"),
-    autoRespond: zod.z.boolean().default(false)
+    sensitivity: zod.z.enum(["low", "medium", "high"]).default("medium")
   }).default({}),
   personalAnalytics: zod.z.object({
     enabled: zod.z.boolean().default(true),
@@ -110,6 +115,7 @@ const IPC_CHANNELS = {
   // QR Auth
   GET_QR: "auth:get-qr",
   ON_QR: "auth:on-qr",
+  ON_AUTHENTICATED: "auth:on-authenticated",
   ON_READY: "auth:on-ready",
   ON_DISCONNECTED: "auth:on-disconnected",
   // Settings
@@ -175,6 +181,11 @@ const electronAPI = {
     const handler = (_, qr) => callback(qr);
     electron.ipcRenderer.on(IPC_CHANNELS.ON_QR, handler);
     return () => electron.ipcRenderer.removeListener(IPC_CHANNELS.ON_QR, handler);
+  },
+  onAuthenticated: (callback) => {
+    const handler = () => callback();
+    electron.ipcRenderer.on(IPC_CHANNELS.ON_AUTHENTICATED, handler);
+    return () => electron.ipcRenderer.removeListener(IPC_CHANNELS.ON_AUTHENTICATED, handler);
   },
   onReady: (callback) => {
     const handler = () => callback();

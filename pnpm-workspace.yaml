@@ -2,3 +2,6 @@ onlyBuiltDependencies:
   - electron
   - esbuild
   - puppeteer
+
+patchedDependencies:
+  whatsapp-web.js@1.34.6: patches/whatsapp-web.js@1.34.6.patch

@@ -53,6 +53,7 @@ interface SettingsState {
 
 const defaultSettings: Settings = {
     draftMode: true,
+    replyToUnreadBacklog: false,
     ignoreGroups: true,
     ignoreStatuses: true,
     unsavedContactsOnly: false,
@@ -60,6 +61,10 @@ const defaultSettings: Settings = {
     safeModeEnabled: true,
     minDelay: 5,
     maxDelay: 15,
+    identity: {
+        mode: 'assistant',
+        customInstructions: ''
+    },
     systemPrompt: 'You are JStar, a helpful support assistant. Be polite and concise.',
     blacklist: [],
     whitelist: [],
@@ -88,7 +93,21 @@ const defaultSettings: Settings = {
         pauseDurationMs: 15000,
         doubleTextEnabled: true
     },
-    edition: 'personal' // Default edition
+    edition: 'personal',
+    personalNotes: [],
+    contactCategories: [],
+    moodDetection: {
+        enabled: true,
+        sensitivity: 'medium'
+    },
+    personalAnalytics: {
+        enabled: true,
+        showDailyStats: true,
+        showWeeklyStats: true,
+        showMonthlyStats: true
+    },
+    contacts: [],
+    contactNotes: []
 }
 
 export const useSettingsStore = create<SettingsState>((set) => ({
@@ -108,7 +127,15 @@ interface StatsState {
 }
 
 export const useStatsStore = create<StatsState>((set) => ({
-    stats: { messagesSent: 0, timeSavedMinutes: 0, leadsCaptured: 0 },
+    stats: {
+        messagesSent: 0,
+        timeSavedMinutes: 0,
+        leadsCaptured: 0,
+        customersHelped: 0,
+        uniqueContactIds: [],
+        lastResetDate: new Date().toISOString().split('T')[0] ?? '',
+        dailyUniqueContactIds: []
+    },
     setStats: (stats) => set({ stats })
 }))
 

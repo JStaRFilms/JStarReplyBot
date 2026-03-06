@@ -2,7 +2,15 @@ import { app } from 'electron'
 import { join } from 'path'
 import { Low } from 'lowdb'
 import { JSONFile } from 'lowdb/node'
-import type { Settings, Stats, KnowledgeDocument, DraftMessage, CatalogItem, StyleProfile } from '../shared/types'
+import type {
+    Settings,
+    Stats,
+    KnowledgeDocument,
+    DraftMessage,
+    CatalogItem,
+    StyleProfile,
+    ThreadLifecycleState
+} from '../shared/types'
 import { SettingsSchema } from '../shared/types'
 import { generateSeedData } from './seed-data'
 
@@ -13,7 +21,17 @@ interface DatabaseSchema {
     catalog: CatalogItem[]
     drafts: DraftMessage[]
     messageContexts: Record<string, string> // messageId -> description
+    threadStates: Record<string, ThreadLifecycleState> // contactId -> ThreadLifecycleState
     styleProfile: StyleProfile
+}
+
+function normalizeApprovalItem(draft: DraftMessage): DraftMessage {
+    return {
+        ...draft,
+        status: draft.status || 'draft',
+        proposedReply: draft.proposedReply || '',
+        sentiment: draft.sentiment || 'medium'
+    }
 }
 
 const defaultData: DatabaseSchema = {
@@ -21,12 +39,17 @@ const defaultData: DatabaseSchema = {
     stats: {
         messagesSent: 0,
         timeSavedMinutes: 0,
-        leadsCaptured: 0
+        leadsCaptured: 0,
+        customersHelped: 0,
+        uniqueContactIds: [],
+        lastResetDate: new Date().toISOString().split('T')[0] ?? '',
+        dailyUniqueContactIds: []
     },
     documents: [],
     catalog: [],
     drafts: [],
     messageContexts: {},
+    threadStates: {},
     styleProfile: {
         global: {
             vocabulary: [],
@@ -53,8 +76,66 @@ export async function initDatabase(): Promise<void> {
 
     await db.read()
 
-    // Ensure defaults exist
-    db.data = { ...defaultData, ...db.data }
+    const rawData = (db.data || defaultData) as DatabaseSchema & {
+        sessions?: Record<string, { contactId: string; lastInteractionTime: number; currentTopic?: string }>
+    }
+
+    const migratedThreadStates = {
+        ...Object.fromEntries(
+            Object.entries(rawData.sessions || {}).map(([contactId, session]) => ([
+                contactId,
+                {
+                    contactId,
+                    status: 'active' as const,
+                    lastIncomingAt: session.lastInteractionTime,
+                    lastJudgeSummary: session.currentTopic
+                        ? `Migrated legacy topic: ${session.currentTopic}`
+                        : 'Migrated from legacy session state',
+                    rollingMoodTrend: 'unknown' as const,
+                    lastSessionState: 'continuing' as const
+                }
+            ]))
+        ),
+        ...(rawData.threadStates || {})
+    }
+
+    const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem)
+
+    // Ensure defaults exist (Deep merge for settings and stats)
+    db.data = {
+        ...defaultData,
+        ...rawData,
+        drafts: migratedDrafts,
+        threadStates: migratedThreadStates,
+        settings: SettingsSchema.parse({
+            ...(rawData.settings || {}),
+            moodDetection: {
+                ...defaultData.settings.moodDetection,
+                ...(rawData.settings?.moodDetection || {})
+            },
+            identity: {
+                ...defaultData.settings.identity,
+                ...(rawData.settings?.identity || {})
+            }
+        }),
+        stats: {
+            ...defaultData.stats,
+            ...(rawData.stats || {})
+        },
+        styleProfile: {
+            ...defaultData.styleProfile,
+            ...(rawData.styleProfile || {}),
+            global: {
+                ...defaultData.styleProfile.global,
+                ...(rawData.styleProfile?.global || {}),
+                patterns: {
+                    ...defaultData.styleProfile.global.patterns,
+                    ...(rawData.styleProfile?.global?.patterns || {})
+                }
+            },
+            perChat: rawData.styleProfile?.perChat || {}
+        }
+    }
     await db.write()
 }
 
@@ -108,6 +189,44 @@ export async function incrementStats(updates: Partial<Stats>): Promise<Stats> {
     return db.data.stats
 }
 
+export async function trackInteraction(contactId: string): Promise<{ isNew: boolean, isNewToday: boolean }> {
+    const db = getDb()
+    await db.read()
+
+    const today = new Date().toISOString().split('T')[0] ?? ''
+    let isNew = false
+    let isNewToday = false
+
+    // Check Total Unique
+    if (!db.data.stats.uniqueContactIds.includes(contactId)) {
+        db.data.stats.uniqueContactIds.push(contactId)
+        db.data.stats.customersHelped += 1
+        isNew = true
+    }
+
+    // Check Daily Unique
+    if (db.data.stats.lastResetDate !== today) {
+        // Reset for new day
+        db.data.stats.lastResetDate = today
+        db.data.stats.dailyUniqueContactIds = [contactId]
+        isNewToday = true
+    } else if (!db.data.stats.dailyUniqueContactIds.includes(contactId)) {
+        db.data.stats.dailyUniqueContactIds.push(contactId)
+        isNewToday = true
+    }
+
+    await db.write()
+    return { isNew, isNewToday }
+}
+
+export async function saveStats(updates: Partial<Stats>): Promise<Stats> {
+    const db = getDb()
+    await db.read()
+    db.data.stats = { ...db.data.stats, ...updates }
+    await db.write()
+    return db.data.stats
+}
+
 // ============ Documents ============
 export async function getDocuments(): Promise<KnowledgeDocument[]> {
     const db = getDb()
@@ -143,13 +262,13 @@ export async function updateDocument(id: string, updates: Partial<KnowledgeDocum
 export async function getDrafts(): Promise<DraftMessage[]> {
     const db = getDb()
     await db.read()
-    return db.data.drafts || []
+    return (db.data.drafts || []).map(normalizeApprovalItem)
 }
 
 export async function addDraft(draft: DraftMessage): Promise<void> {
     const db = getDb()
     await db.read()
-    db.data.drafts.push(draft)
+    db.data.drafts.push(normalizeApprovalItem(draft))
     await db.write()
 }
 
@@ -165,7 +284,7 @@ export async function updateDraft(id: string, updates: Partial<DraftMessage>): P
     await db.read()
     const idx = db.data.drafts.findIndex(d => d.id === id)
     if (idx !== -1) {
-        db.data.drafts[idx] = { ...db.data.drafts[idx], ...updates } as DraftMessage
+        db.data.drafts[idx] = normalizeApprovalItem({ ...db.data.drafts[idx], ...updates } as DraftMessage)
         await db.write()
     }
 }
@@ -261,4 +380,35 @@ export async function saveStyleProfile(profile: Partial<StyleProfile>): Promise<
     db.data.styleProfile = { ...db.data.styleProfile, ...profile }
     await db.write()
     return db.data.styleProfile
+}
+
+
+// ============ Thread Lifecycle ============
+export async function getThreadState(contactId: string): Promise<ThreadLifecycleState | null> {
+    const db = getDb()
+    await db.read()
+    return db.data.threadStates?.[contactId] || null
+}
+
+export async function updateThreadState(
+    contactId: string,
+    updates: Partial<ThreadLifecycleState>
+): Promise<ThreadLifecycleState> {
+    const db = getDb()
+    await db.read()
+
+    if (!db.data.threadStates) db.data.threadStates = {}
+
+    const existing = db.data.threadStates[contactId] || {
+        contactId,
+        status: 'active',
+        rollingMoodTrend: 'unknown',
+        lastSessionState: 'fresh_day'
+    }
+
+    const updated = { ...existing, ...updates, contactId }
+    db.data.threadStates[contactId] = updated
+
+    await db.write()
+    return updated
 }

@@ -4,25 +4,48 @@ import { app } from 'electron'
 import { join } from 'path'
 import * as qrcode from 'qrcode'
 import { log } from './logger'
-import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, saveMessageContext, getMessageContext } from './db'
+import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, getMessageContext, saveMessageContext } from './db'
 import { generateAIReply } from './ai-engine'
-import { analyzeMedia } from './services/multimodal.service'
+import { analyzeMedia, createMultimodalAttachment, type MultimodalAttachment } from './services/multimodal.service'
 import { SmartQueueService } from './services/queue.service'
-import { embedMessage, recallMemory, getRecentHistory } from './services/conversation-memory.service'
+import { embedMessage, getRecentHistory, recallMemory } from './services/conversation-memory.service'
+import { conversationJudgeService } from './services/conversation-judge.service'
 import { ownerInterceptService } from './services/owner-intercept.service'
 import { styleProfileService } from './services/style-profile.service'
+import { threadLifecycleService } from './services/thread-lifecycle.service'
 import { ContactManagementService } from './services/contact-management.service'
+import { analyticsService } from './services/analytics.service'
 import { FEATURE_DEFAULTS } from '../shared/config/features'
-import type { ConnectionStatus, DraftMessage, Settings } from '../shared/types'
+import type { ConnectionStatus, DraftMessage, QueueProcessedEvent, Settings } from '../shared/types'
 import { IPC_CHANNELS } from '../shared/types'
+
+type ReplyEligibility = {
+    shouldReply: boolean
+    reason?: string
+    surfaceInUi?: boolean
+}
+
+type BufferedMessage = Message & {
+    _multimodalContext?: string
+    _multimodalAttachments?: MultimodalAttachment[]
+}
 
 export class WhatsAppClient {
     private client: Client | null = null
     private status: ConnectionStatus = 'disconnected'
     private qrCodeDataUrl: string | null = null
     private isRunning = false
+    private startPromise: Promise<void> | null = null
+    private stopPromise: Promise<void> | null = null
+    private needsClientReset = false
+    private connectionProbeId = 0
+    private unreadPollTimer: NodeJS.Timeout | null = null
+    private connectedAtMs = 0
+    private seenMessageIds = new Set<string>()
+    private seenMessageOrder: string[] = []
     private queueService: SmartQueueService
     private contactManagementService: ContactManagementService
+    private automatedOutgoingGuards = new Map<string, { count: number; expiresAt: number }>()
 
     constructor() {
         this.contactManagementService = ContactManagementService.getInstance()
@@ -35,7 +58,10 @@ export class WhatsAppClient {
         const authPath = join(userDataPath, '.wwebjs_auth')
 
         this.client = new Client({
-            authStrategy: new LocalAuth({ dataPath: authPath }),
+            authStrategy: new LocalAuth({
+                dataPath: authPath,
+                rmMaxRetries: 10
+            }),
             puppeteer: {
                 headless: true,
                 args: [
@@ -63,10 +89,8 @@ export class WhatsAppClient {
         })
 
         this.client.on('ready', async () => {
-            log('INFO', 'WhatsApp client is ready!')
-            this.status = 'connected'
-            this.qrCodeDataUrl = null
-            this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true)
+            this.connectionProbeId++
+            this.markConnected('ready')
 
             // FIX: Inject polyfill for missing WhatsApp Web internal function (Store.ContactMethods)
             try {
@@ -93,21 +117,34 @@ export class WhatsAppClient {
 
         this.client.on('authenticated', () => {
             log('INFO', 'WhatsApp authenticated successfully')
+            this.status = 'connecting'
+            this.qrCodeDataUrl = null
+            this.broadcastToRenderer(IPC_CHANNELS.ON_AUTHENTICATED, true)
+            void this.startConnectionProbe()
         })
 
         this.client.on('auth_failure', (msg) => {
             log('ERROR', `Authentication failed: ${msg}`)
+            this.isRunning = false
             this.status = 'disconnected'
+            this.needsClientReset = true
+            this.connectionProbeId++
         })
 
         this.client.on('disconnected', (reason) => {
             log('WARN', `WhatsApp disconnected: ${reason}`)
+            this.isRunning = false
             this.status = 'disconnected'
+            this.qrCodeDataUrl = null
+            this.needsClientReset = true
+            this.connectionProbeId++
+            this.stopUnreadPolling()
             this.broadcastToRenderer(IPC_CHANNELS.ON_DISCONNECTED, reason)
         })
 
         this.client.on('message', async (msg) => {
             if (!this.isRunning) return
+            if (!this.registerSeenMessage(msg.id._serialized)) return
             await this.handleIncomingMessage(msg)
         })
 
@@ -118,6 +155,7 @@ export class WhatsAppClient {
 
             // Only process outgoing messages (from owner) here
             if (msg.fromMe) {
+                this.registerSeenMessage(msg.id._serialized)
                 await this.handleOwnerMessage(msg)
             }
         })
@@ -137,13 +175,21 @@ export class WhatsAppClient {
      */
     private async handleOwnerMessage(msg: Message): Promise<void> {
         try {
+            const chatId = msg.to
+            if (this.consumeAutomatedOutgoingGuard(chatId)) {
+                log('DEBUG', `[OwnerIntercept] Ignoring automated outgoing message for ${chatId}`)
+                return
+            }
+
+            const contactId = this.normalizeContactId(chatId)
+            const ownerTimestamp = typeof msg.timestamp === 'number' ? msg.timestamp * 1000 : Date.now()
+
+            await threadLifecycleService.recordOwnerOutgoing(contactId, ownerTimestamp)
+
             const settings = await getSettings()
             const features = FEATURE_DEFAULTS[settings.edition || 'personal']
             if (!features.ownerInterception) return
             if (settings.ownerIntercept?.enabled === false) return
-
-            // msg.to is the recipient (customer) for outgoing messages
-            const chatId = msg.to
 
             log('INFO', `[OwnerIntercept] Owner sent message to ${chatId}: "${msg.body.substring(0, 30)}..."`)
 
@@ -225,10 +271,7 @@ export class WhatsAppClient {
             // but we keep this check as a safety net
             if (msg.fromMe) return
 
-            // Pre-check for simple filters
-            if (settings.ignoreGroups && msg.from.includes('@g.us')) return
-            if (settings.ignoreGroups && msg.from.includes('@g.us')) return
-            if (settings.ignoreStatuses && msg.from.includes('@broadcast') && !msg.from.includes('@newsletter')) return
+            // Newsletter messages are never eligible for automation.
             if (msg.from.includes('@newsletter')) return
 
             // Ignore system messages and non-chat types
@@ -247,14 +290,9 @@ export class WhatsAppClient {
                 log('WARN', `Contact lookup failed: ${e}`)
             }
 
-            // Apply filters (Groups, Statuses, Blacklist, Whitelist, Unsaved Only)
-            if (!this.shouldReply(msg, settings, contact)) {
-                return
-            }
-
             // Improved Name Resolution
             let contactName = 'Unknown'
-            let contactNumber = msg.from.replace('@c.us', '')
+            let contactNumber = this.normalizeContactId(msg.from)
 
             if (contact) {
                 contactName = contact.name || contact.pushname || contact.number || contactNumber
@@ -266,8 +304,35 @@ export class WhatsAppClient {
                 contactName = rawName || contactNumber
             }
 
+            // Apply filters (Groups, Statuses, Blacklist, Whitelist, Unsaved Only)
+            const eligibility = this.evaluateReplyEligibility(msg, settings, contact)
+            if (!eligibility.shouldReply) {
+                if (eligibility.surfaceInUi) {
+                    await this.recordSkippedDecision({
+                        chatId: msg.from,
+                        contactName,
+                        contactNumber,
+                        originalMessageId: msg.id._serialized,
+                        query: this.describeIncomingQuery(msg),
+                        reason: eligibility.reason || 'Message skipped by inbound filter',
+                        emitFeedEvent: true
+                    })
+                }
+                return
+            }
+
+            // Track analytics for received message
+            await analyticsService.trackMessage(
+                msg.id._serialized,
+                'received',
+                contactNumber,
+                contactName,
+                msg.body
+            )
+
             // MULTIMODAL HANDLING
             let multimodalContext = ''
+            const multimodalAttachments: MultimodalAttachment[] = []
             if (msg.hasMedia) {
                 try {
                     const media = await msg.downloadMedia()
@@ -276,46 +341,21 @@ export class WhatsAppClient {
 
                         // Audio Handling
                         if (settings.voiceEnabled && (mime.includes('audio') || mime.includes('ogg'))) {
-                            log('INFO', 'Processing Voice Note...')
-                            const analysis = await analyzeMedia('audio', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[VOICE NOTE TRANSCRIPTION]: "${analysis}"`
-                                msg.body = `(Sent a Voice Note: "${analysis}")`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Sticker Handling (separate from images - may be animated)
-                        if (settings.visionEnabled && msg.type === 'sticker') {
-                            log('INFO', 'Processing Sticker (may be animated)...')
-                            const analysis = await analyzeMedia('sticker', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[STICKER ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent a Sticker: ${analysis})` : `(Sent a Sticker: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Image Handling (non-sticker images)
-                        if (settings.visionEnabled && msg.type !== 'sticker' && mime.includes('image')) {
-                            log('INFO', 'Processing Image...')
-                            const analysis = await analyzeMedia('image', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[IMAGE ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent an Image: ${analysis})` : `(Sent an Image: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Video Handling
-                        if (settings.visionEnabled && (mime.includes('video'))) {
-                            log('INFO', 'Processing Video...')
-                            const analysis = await analyzeMedia('video', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[VIDEO ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent a Video: ${analysis})` : `(Sent a Video: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
+                            log('INFO', 'Queued Voice Note for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('audio', media.data, mime))
+                            multimodalContext = '[VOICE NOTE ATTACHMENT]'
+                        } else if (settings.visionEnabled && msg.type === 'sticker') {
+                            log('INFO', 'Queued Sticker for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('sticker', media.data, mime))
+                            multimodalContext = '[STICKER ATTACHMENT]'
+                        } else if (settings.visionEnabled && msg.type !== 'sticker' && mime.includes('image')) {
+                            log('INFO', 'Queued Image for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('image', media.data, mime))
+                            multimodalContext = '[IMAGE ATTACHMENT]'
+                        } else if (settings.visionEnabled && mime.includes('video')) {
+                            log('INFO', 'Queued Video for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('video', media.data, mime))
+                            multimodalContext = '[VIDEO ATTACHMENT]'
                         }
                     }
                 } catch (mediaError) {
@@ -326,8 +366,9 @@ export class WhatsAppClient {
             // ENQUEUE: Push to Smart Aggregation Queue
             // using msg.from (phone number) as the unique key
             // We attach the context to the message object (hacky but works for now)
-            // @ts-ignore
-            msg._multimodalContext = multimodalContext
+            const bufferedMsg = msg as BufferedMessage
+            bufferedMsg._multimodalContext = multimodalContext
+            bufferedMsg._multimodalAttachments = multimodalAttachments
 
             // If this is a NEW queue (not adding to existing), clear any stale owner context
             // This prevents old owner messages from being applied to new customer queries
@@ -351,7 +392,7 @@ export class WhatsAppClient {
     private async syncContactFromMessage(msg: Message): Promise<void> {
         try {
             let contactName = 'Unknown'
-            let contactNumber = msg.from.replace('@c.us', '')
+            let contactNumber = this.normalizeContactId(msg.from)
             let isSaved = false
 
             // Try to get contact details
@@ -393,7 +434,7 @@ export class WhatsAppClient {
         // Use the last message for context (chat ID, timestamp, etc.)
         const lastMsg = messages[messages.length - 1]
         if (!lastMsg) return { status: 'skipped' }
-        const contactNumber = lastMsg.from.replace('@c.us', '')
+        const contactNumber = this.normalizeContactId(lastMsg.from)
 
         try {
             let chat
@@ -405,60 +446,79 @@ export class WhatsAppClient {
             }
 
             // Combine message bodies with newlines to form a coherent thought
-            const combinedQuery = messages.map(m => m.body).join('\n')
+            const combinedQuery = messages
+                .map(m => m.body.trim())
+                .filter(Boolean)
+                .join('\n')
+            const effectiveQuery = combinedQuery || '(Media-only message)'
 
             // Combine multimodal contexts
-            // @ts-ignore
-            const combinedMultimodal = messages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
+            const bufferedMessages = messages as BufferedMessage[]
+            const combinedMultimodal = bufferedMessages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
+            const combinedAttachments = bufferedMessages.flatMap(m => m._multimodalAttachments || [])
+            const hasMultimodalAttachments = combinedAttachments.length > 0
+            const judgeInput = combinedMultimodal
+                ? (combinedQuery ? `${combinedQuery}\n${combinedMultimodal}` : combinedMultimodal)
+                : effectiveQuery
+            const batchTimestamp = typeof lastMsg.timestamp === 'number' ? lastMsg.timestamp * 1000 : Date.now()
+            const existingThreadState = await threadLifecycleService.getState(contactNumber)
 
-            log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${combinedQuery.substring(0, 50)}..."`)
+            await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp)
 
-            // ========== CONVERSATION MEMORY: Embed User Message ==========
-            if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-                try {
-                    await embedMessage(contactNumber, 'user', combinedQuery, combinedMultimodal || undefined)
-                } catch (embedError) {
-                    log('WARN', `Failed to embed user message: ${embedError}`)
-                }
-            }
+            log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`)
 
             // ========== CONVERSATION MEMORY: Semantic + Recent Recall ==========
             let history: { role: 'user' | 'model'; content: string }[] = []
+            let memoryHints: string[] = []
+            const ownerReplyHistory: string[] = []
             try {
                 if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-                    // Use semantic memory for relevant context
-                    const semanticMemories = await recallMemory(contactNumber, combinedQuery, 5)
-                    const recentMemories = await getRecentHistory(contactNumber, 5)
+                    const semanticQuery = combinedQuery || combinedMultimodal || effectiveQuery
+                    const [semanticMemories, recentMemoriesRaw] = await Promise.all([
+                        recallMemory(contactNumber, semanticQuery, 5),
+                        getRecentHistory(contactNumber, 8)
+                    ])
 
-                    // Merge: prioritize semantic, dedupe by text
-                    const seenTexts = new Set<string>()
-                    const mergedHistory: { role: 'user' | 'model'; content: string }[] = []
+                    const recentMemories = recentMemoriesRaw
+                        .filter(mem => !(mem.role === 'user' && mem.text === effectiveQuery))
+                        .sort((a, b) => a.timestamp - b.timestamp)
 
-                    // Add semantic matches first (most relevant)
-                    for (const mem of semanticMemories) {
-                        if (!seenTexts.has(mem.text)) {
-                            seenTexts.add(mem.text)
-                            const role = mem.role === 'assistant' ? 'model' : 'user'
-                            const content = mem.mediaContext
-                                ? `${mem.text}\n[Media: ${mem.mediaContext}]`
-                                : mem.text
-                            mergedHistory.push({ role, content })
-                        }
-                    }
-
-                    // Add recent messages for continuity (if not already seen)
                     for (const mem of recentMemories) {
-                        if (!seenTexts.has(mem.text)) {
-                            seenTexts.add(mem.text)
-                            const role = mem.role === 'assistant' ? 'model' : 'user'
+                        const content = mem.mediaContext
+                            ? `${mem.text}\n[Media: ${mem.mediaContext}]`
+                            : mem.text
+
+                        if (mem.role === 'owner') {
+                            ownerReplyHistory.push(content)
+                            continue
+                        }
+
+                        history.push({
+                            role: mem.role === 'assistant' ? 'model' : 'user',
+                            content
+                        })
+                    }
+
+                    const recentMemoryKeys = new Set(
+                        recentMemories.map(mem => `${mem.role}:${mem.text}:${mem.mediaContext}`)
+                    )
+
+                    memoryHints = semanticMemories
+                        .filter(mem => !recentMemoryKeys.has(`${mem.role}:${mem.text}:${mem.mediaContext}`))
+                        .sort((a, b) => b.relevance - a.relevance)
+                        .slice(0, 4)
+                        .map(mem => {
+                            const prefix = mem.role === 'assistant'
+                                ? 'Earlier owner reply'
+                                : mem.role === 'owner'
+                                    ? 'Earlier manual owner message'
+                                    : 'Earlier contact message'
                             const content = mem.mediaContext
                                 ? `${mem.text}\n[Media: ${mem.mediaContext}]`
                                 : mem.text
-                            mergedHistory.push({ role, content })
-                        }
-                    }
+                            return `${prefix}: ${content}`
+                        })
 
-                    history = mergedHistory
                     log('DEBUG', `[Memory] Retrieved ${semanticMemories.length} semantic + ${recentMemories.length} recent memories for ${contactName}`)
                 } else {
                     // Fallback: Use legacy fetchMessages approach
@@ -471,54 +531,32 @@ export class WhatsAppClient {
                             const context = await getMessageContext(m.id._serialized)
                             const role = m.fromMe ? 'model' : 'user'
                             const content = context ? `${m.body}\n[Context: ${context}]` : m.body
-                            return { role, content } as { role: 'user' | 'model'; content: string }
+                            const timestamp = typeof m.timestamp === 'number' ? m.timestamp * 1000 : 0
+                            return { role, content, timestamp } as { role: 'user' | 'model'; content: string; timestamp: number }
                         })
 
-                    history = await Promise.all(historyPromises)
+                    history = (await Promise.all(historyPromises))
+                        .sort((a, b) => a.timestamp - b.timestamp)
+                        .map(({ role, content }) => ({ role, content }))
                 }
             } catch (histError) {
                 log('WARN', `Failed to fetch history: ${histError}`)
             }
 
-            // ========== OWNER INTERCEPTION: Collaborative Mode ==========
-            let collaborativePrompt = ''
-            let isCollaborativeMode = false
             const ownerContext = ownerInterceptService.getOwnerContext(contactNumber + '@c.us')
-
             if (ownerContext && settings.ownerIntercept?.enabled !== false) {
-                isCollaborativeMode = true
-                log('INFO', `[OwnerIntercept] Collaborative mode active - owner said: "${ownerContext.ownerMessage.substring(0, 50)}..."${ownerContext.ownerMediaContext ? ' [with media]' : ''}`)
-
-                // Add owner's message to history as a "model" message (since we are the model)
-                // Include media context if present
                 const ownerFullMessage = ownerContext.ownerMediaContext
-                    ? `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}\n${ownerContext.ownerMediaContext}`
-                    : `[OWNER JUST REPLIED]: ${ownerContext.ownerMessage}`
-                history.push({
-                    role: 'model',
-                    content: ownerFullMessage
-                })
+                    ? `${ownerContext.ownerMessage}\n${ownerContext.ownerMediaContext}`
+                    : ownerContext.ownerMessage
+                ownerReplyHistory.unshift(ownerFullMessage)
+            }
 
-                // Modify the system prompt to handle collaborative mode
-                const mediaNote = ownerContext.ownerMediaContext
-                    ? `\nThe owner also sent media: ${ownerContext.ownerMediaContext}`
-                    : ''
-                collaborativePrompt = `
-
-=== COLLABORATIVE MODE ACTIVE ===
-The business owner has just replied to this customer with: "${ownerContext.ownerMessage}"${mediaNote}
-
-Your job is to decide:
-1. If the owner's reply FULLY addresses the customer's question(s), respond ONLY with: [NO_REPLY_NEEDED]
-2. If you can add VALUE (e.g., answer an unanswered question, provide pricing, clarify something), write a brief follow-up message.
-3. If writing a follow-up, start with [REPLY_MODE: PLAIN] or [REPLY_MODE: QUOTE] to indicate whether to send as a plain message or quote a specific customer message.
-
-DO NOT repeat what the owner said. DO NOT be redundant. Be brief and additive.
-If in doubt, choose [NO_REPLY_NEEDED].
-=================================
-
-`
-
+            if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
+                try {
+                    await embedMessage(contactNumber, 'user', effectiveQuery, combinedMultimodal || undefined)
+                } catch (embedError) {
+                    log('WARN', `Failed to embed user message: ${embedError}`)
+                }
             }
 
 
@@ -530,66 +568,157 @@ If in doubt, choose [NO_REPLY_NEEDED].
                 styleContext = await styleProfileService.getStyleForChat(contactNumber) // Use number as ID for now
             }
 
-            // Generate AI reply using the COMBINED query
-            let reply
-            try {
-                const effectivePrompt = collaborativePrompt + settings.systemPrompt
-                reply = await generateAIReply(combinedQuery, effectivePrompt, history, combinedMultimodal, styleContext)
-            } catch (aiError) {
-                const errorStr = String(aiError)
-                log('ERROR', `AI Gen Failed: ${errorStr}`)
-                return { status: 'failed', error: errorStr.includes('402') ? 'License Expired' : 'AI Service Error' }
-            }
+            const judgeResult = await conversationJudgeService.judge({
+                currentIncomingBatch: judgeInput,
+                currentIncomingAt: batchTimestamp,
+                recentThreadHistory: history,
+                ownerReplyHistory,
+                rollingState: existingThreadState,
+                styleProfile: styleContext,
+                settings
+            })
 
-            // Clear owner context after processing (whether we reply or not)
-            if (isCollaborativeMode) {
+            await threadLifecycleService.updateJudgeSnapshot(contactNumber, judgeResult)
+
+            if (ownerContext) {
                 ownerInterceptService.clearChat(contactNumber + '@c.us')
             }
 
-            if (!reply) {
-                log('WARN', 'No reply generated by AI (Empty response)')
-                return { status: 'skipped', error: 'Empty AI Response' }
-            }
-
-            // ========== OWNER INTERCEPTION: Check for NO_REPLY_NEEDED ==========
-            if (reply.text.includes('[NO_REPLY_NEEDED]')) {
-                log('INFO', `[OwnerIntercept] AI decided owner's reply was sufficient - staying silent`)
-                return { status: 'skipped', error: 'Owner handled it' }
-            }
-
-            // Parse reply mode if present
-            let replyMode: 'plain' | 'quote' = 'plain'
-            if (reply.text.includes('[REPLY_MODE: QUOTE]')) {
-                replyMode = 'quote'
-                reply.text = reply.text.replace('[REPLY_MODE: QUOTE]', '').trim()
-            } else if (reply.text.includes('[REPLY_MODE: PLAIN]')) {
-                reply.text = reply.text.replace('[REPLY_MODE: PLAIN]', '').trim()
-            }
-
-            // Check for human handover keywords
-            const handoverRequested = settings.humanHandoverEnabled && messages.some(m =>
-                this.detectHandoverRequest(m.body)
-            )
-
-            if (handoverRequested) {
-                log('INFO', `Human handover requested by ${contactName} - Force creating draft`)
-            }
-
-            // Decide: Draft or Auto-Send?
-            // FORCE DRAFT if:
-            // 1. Settings.draftMode is ON
-            // 2. Handover is requested (Safety first)
-            if (settings.draftMode || handoverRequested) {
-                const draft: DraftMessage = {
-                    id: `draft_${Date.now()}`,
+            if (judgeResult.sessionState === 'dead') {
+                await this.recordSkippedDecision({
                     chatId: chat.id._serialized,
                     contactName,
                     contactNumber,
-                    originalMessageId: lastMsg.id._serialized, // Link to newest message
-                    query: combinedQuery, // Store the FULL aggregated query
+                    originalMessageId: lastMsg.id._serialized,
+                    query: effectiveQuery,
+                    reason: judgeResult.handoverReason || 'Dead thread blocked automation',
+                    messageCount: messages.length,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: existingThreadState.status,
+                    isHandover: true,
+                    handoverReason: judgeResult.handoverReason
+                })
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Dead thread blocked automation' }
+            }
+
+            if (judgeResult.sessionState === 'paused') {
+                await this.recordSkippedDecision({
+                    chatId: chat.id._serialized,
+                    contactName,
+                    contactNumber,
+                    originalMessageId: lastMsg.id._serialized,
+                    query: effectiveQuery,
+                    reason: judgeResult.handoverReason || 'Paused thread blocked automation',
+                    messageCount: messages.length,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: existingThreadState.status,
+                    isHandover: true,
+                    handoverReason: judgeResult.handoverReason
+                })
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Paused thread blocked automation' }
+            }
+
+            const shouldPauseThread = judgeResult.shouldPauseThread
+            const shouldCreateDraft = judgeResult.shouldCreateDraft || settings.draftMode
+
+            if (!judgeResult.shouldAutoReply && !shouldCreateDraft) {
+                await this.recordSkippedDecision({
+                    chatId: chat.id._serialized,
+                    contactName,
+                    contactNumber,
+                    originalMessageId: lastMsg.id._serialized,
+                    query: effectiveQuery,
+                    reason: judgeResult.handoverReason || 'Judge blocked auto-reply',
+                    messageCount: messages.length,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: existingThreadState.status,
+                    isHandover: judgeResult.shouldPauseThread,
+                    handoverReason: judgeResult.handoverReason
+                })
+                return { status: 'skipped', error: judgeResult.handoverReason || 'Judge blocked auto-reply' }
+            }
+
+            // Generate AI reply using the COMBINED query
+            const reply = await generateAIReply({
+                userMessage: combinedQuery,
+                systemPrompt: settings.systemPrompt,
+                history,
+                memoryHints,
+                multimodalContext: combinedMultimodal,
+                multimodalAttachments: combinedAttachments,
+                styleContext,
+                contactId: contactNumber,
+                contactName,
+                judgeResult,
+                threadState: existingThreadState,
+                ownerReplyHistory,
+                deliveryMode: shouldCreateDraft ? 'draft' : 'auto_reply'
+            })
+
+            if (!reply) {
+                log('WARN', 'No reply generated by AI (Empty response)')
+                await this.recordSkippedDecision({
+                    chatId: chat.id._serialized,
+                    contactName,
+                    contactNumber,
+                    originalMessageId: lastMsg.id._serialized,
+                    query: effectiveQuery,
+                    reason: 'Empty AI Response',
+                    messageCount: messages.length,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: existingThreadState.status
+                })
+                return { status: 'skipped', error: 'Empty AI Response' }
+            }
+
+            const mediaMemoryToPersist = reply.mediaMemory?.trim() || (
+                hasMultimodalAttachments
+                    ? combinedAttachments.length === 1
+                        ? 'person sent a media attachment.'
+                        : 'person sent multiple media attachments.'
+                    : ''
+            )
+
+            if (mediaMemoryToPersist) {
+                try {
+                    if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
+                        await embedMessage(contactNumber, 'user', effectiveQuery, mediaMemoryToPersist)
+                    }
+
+                    await Promise.all(
+                        bufferedMessages
+                            .filter(message => (message._multimodalAttachments || []).length > 0)
+                            .map(message => saveMessageContext(message.id._serialized, mediaMemoryToPersist))
+                    )
+                } catch (memoryError) {
+                    log('WARN', `Failed to persist multimodal memory: ${memoryError}`)
+                }
+            }
+
+            if (shouldPauseThread) {
+                await threadLifecycleService.pauseThread(
+                    contactNumber,
+                    judgeResult.handoverReason || judgeResult.continuityReason,
+                    judgeResult
+                )
+            }
+
+            if (shouldCreateDraft) {
+                const postJudgeState = await threadLifecycleService.getState(contactNumber)
+                const draft: DraftMessage = {
+                    id: `draft_${Date.now()}`,
+                    status: 'draft',
+                    chatId: chat.id._serialized,
+                    contactName,
+                    contactNumber,
+                    originalMessageId: lastMsg.id._serialized,
+                    query: effectiveQuery,
                     proposedReply: reply.text,
                     sentiment: reply.sentiment,
-                    isHandover: handoverRequested || false,
+                    isHandover: shouldPauseThread || false,
+                    handoverReason: judgeResult.handoverReason,
+                    judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                    threadStatusAtCreation: postJudgeState.status,
                     createdAt: Date.now()
                 }
 
@@ -606,11 +735,22 @@ If in doubt, choose [NO_REPLY_NEEDED].
 
             // Auto mode: send with safe mode delays
             try {
-                // Pass replyMode and collaborative flag to control quote behavior
-                const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, isCollaborativeMode ? replyMode : 'quote')
+                const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, 'quote')
 
                 // If send was aborted (owner intercepted), skip embed and broadcast
                 if (!wasSent) {
+                    await this.recordSkippedDecision({
+                        chatId: chat.id._serialized,
+                        contactName,
+                        contactNumber,
+                        originalMessageId: lastMsg.id._serialized,
+                        query: effectiveQuery,
+                        proposedReply: reply.text,
+                        reason: 'Owner intercepted during send',
+                        messageCount: messages.length,
+                        judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+                        threadStatusAtCreation: existingThreadState.status
+                    })
                     return { status: 'skipped', error: 'Owner intercepted during send' }
                 }
 
@@ -621,7 +761,7 @@ If in doubt, choose [NO_REPLY_NEEDED].
                     id: `activity_${Date.now()}`,
                     contact: contactName,
                     time: timeStr,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     response: reply.text,
                     timestamp: Date.now()
                 })
@@ -634,6 +774,8 @@ If in doubt, choose [NO_REPLY_NEEDED].
                         log('WARN', `Failed to embed bot reply: ${embedError}`)
                     }
                 }
+
+                await threadLifecycleService.recordAutoReply(contactNumber, judgeResult)
 
                 return { status: 'sent', reply: reply.text }
 
@@ -648,52 +790,188 @@ If in doubt, choose [NO_REPLY_NEEDED].
         }
     }
 
-    private shouldReply(msg: Message, settings: Settings, contact?: Contact): boolean {
-        // 1. Ignore own messages (Always)
-        if (msg.fromMe) return false
+    private describeIncomingQuery(msg: Message): string {
+        const text = msg.body?.trim()
+        if (text) return text
+        return `[${msg.type}]`
+    }
 
-        // 2. Blacklist Check (Always Ignore)
-        // Check exact match or raw number match
-        const senderNumber = msg.from.replace('@c.us', '')
-        if (settings.blacklist.includes(msg.from) || settings.blacklist.includes(senderNumber)) {
-            log('DEBUG', `Blocked by blacklist: ${msg.from}`)
-            return false
+    private async enqueueApprovalItem(item: DraftMessage): Promise<void> {
+        await addDbDraft(item)
+        this.broadcastToRenderer(IPC_CHANNELS.ON_NEW_DRAFT, item)
+    }
+
+    private async recordSkippedDecision({
+        chatId,
+        contactName,
+        contactNumber,
+        originalMessageId,
+        query,
+        reason,
+        messageCount = 1,
+        proposedReply = '',
+        judgeSummary,
+        threadStatusAtCreation,
+        isHandover,
+        handoverReason,
+        emitFeedEvent = false
+    }: {
+        chatId: string
+        contactName: string
+        contactNumber: string
+        originalMessageId: string
+        query: string
+        reason: string
+        messageCount?: number
+        proposedReply?: string
+        judgeSummary?: string
+        threadStatusAtCreation?: DraftMessage['threadStatusAtCreation']
+        isHandover?: boolean
+        handoverReason?: string
+        emitFeedEvent?: boolean
+    }): Promise<void> {
+        const timestamp = Date.now()
+        const approvalItem: DraftMessage = {
+            id: `skipped_${originalMessageId}_${timestamp}`,
+            status: 'skipped',
+            chatId,
+            contactName,
+            contactNumber,
+            originalMessageId,
+            query,
+            proposedReply,
+            sentiment: 'medium',
+            skipReason: reason,
+            isHandover,
+            handoverReason,
+            judgeSummary,
+            threadStatusAtCreation,
+            createdAt: timestamp
         }
 
-        // 3. Whitelist Check (Always Allow / Priority)
-        // If whitelisted, we skip other filters (Groups, Statuses, Unsaved Only)
-        if (settings.whitelist.includes(msg.from) || settings.whitelist.includes(senderNumber)) {
-            log('DEBUG', `Allowed by whitelist: ${msg.from}`)
-            return true
+        try {
+            await this.enqueueApprovalItem(approvalItem)
+        } catch (dbError) {
+            log('ERROR', `Failed to persist skipped approval item: ${dbError}`)
         }
 
-        // 4. Ignore groups if setting enabled
+        if (emitFeedEvent) {
+            const event: QueueProcessedEvent = {
+                contactId: chatId,
+                contactName,
+                messageCount,
+                aggregatedPrompt: query,
+                costSaved: 0,
+                timestamp,
+                status: 'skipped',
+                error: reason
+            }
+            this.broadcastToRenderer(IPC_CHANNELS.ON_QUEUE_PROCESSED, event)
+        }
+    }
+
+    private evaluateReplyEligibility(msg: Message, settings: Settings, contact?: Contact): ReplyEligibility {
+        if (msg.fromMe) return { shouldReply: false, reason: 'Outgoing message ignored', surfaceInUi: false }
+
         if (settings.ignoreGroups && msg.from.includes('@g.us')) {
-            return false
+            return { shouldReply: false, reason: 'Group message skipped by settings', surfaceInUi: false }
         }
 
-        // 5. Ignore status broadcasts if setting enabled
         if (settings.ignoreStatuses && msg.from.includes('@broadcast')) {
-            return false
+            return { shouldReply: false, reason: 'Broadcast/status message skipped by settings', surfaceInUi: false }
         }
 
-        // 6. Unsaved Contacts Only check
-        // "Unsaved" means NOT in my contacts AND no name in phonebook
+        if (this.isContactInList(settings.blacklist, msg, contact)) {
+            log('DEBUG', `Blocked by blacklist: ${msg.from}`)
+            return { shouldReply: false, reason: 'Blocked by blacklist', surfaceInUi: true }
+        }
+
+        const whitelistEnabled = settings.whitelist.length > 0
+        const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact)
+
+        if (whitelistEnabled) {
+            if (!isWhitelisted) {
+                log('DEBUG', `Blocked by whitelist-only mode: ${msg.from}`)
+                return { shouldReply: false, reason: 'Blocked by whitelist-only mode', surfaceInUi: true }
+            }
+
+            log('DEBUG', `Allowed by whitelist: ${msg.from}`)
+            return { shouldReply: true }
+        }
+
         if (settings.unsavedContactsOnly) {
             const isSaved = contact?.isMyContact || (contact?.name && contact?.name !== contact?.number)
             if (isSaved) {
                 log('DEBUG', `Skipping message from saved contact: ${contact?.name || msg.from}`)
-                return false
+                return { shouldReply: false, reason: 'Saved contact skipped by unsaved-only mode', surfaceInUi: true }
             }
         }
 
-        return true
+        return { shouldReply: true }
     }
 
-    private detectHandoverRequest(text: string): boolean {
-        const keywords = ['human', 'speak to a person', 'real person', 'agent', 'support', 'help me', 'customer service']
-        const lowerText = text.toLowerCase()
-        return keywords.some(kw => lowerText.includes(kw))
+    private isContactInList(list: string[], msg: Message, contact?: Contact): boolean {
+        if (list.length === 0) return false
+
+        const comparableIds = this.getComparableContactIds(msg, contact)
+
+        return list.some(entry => comparableIds.has(this.normalizeContactToken(entry)))
+    }
+
+    private getComparableContactIds(msg: Message, contact?: Contact): Set<string> {
+        const comparableIds = new Set<string>()
+        comparableIds.add(this.normalizeContactToken(msg.from))
+        comparableIds.add(this.normalizeContactToken(this.normalizeContactId(msg.from)))
+
+        if (contact?.number) {
+            comparableIds.add(this.normalizeContactToken(contact.number))
+        }
+
+        return comparableIds
+    }
+
+    private normalizeContactToken(value: string): string {
+        const trimmed = value.trim().replace(/[\s+]/g, '').toLowerCase()
+        const atIndex = trimmed.indexOf('@')
+
+        if (atIndex === -1) {
+            return trimmed
+        }
+
+        return trimmed.slice(0, atIndex)
+    }
+
+    private normalizeContactId(chatId: string): string {
+        return this.normalizeContactToken(chatId)
+    }
+
+    private markAutomatedOutgoing(chatId: string): void {
+        const existing = this.automatedOutgoingGuards.get(chatId)
+        this.automatedOutgoingGuards.set(chatId, {
+            count: (existing?.count || 0) + 1,
+            expiresAt: Date.now() + 5000
+        })
+    }
+
+    private consumeAutomatedOutgoingGuard(chatId: string): boolean {
+        const existing = this.automatedOutgoingGuards.get(chatId)
+        if (!existing) return false
+
+        if (existing.expiresAt < Date.now()) {
+            this.automatedOutgoingGuards.delete(chatId)
+            return false
+        }
+
+        if (existing.count <= 1) {
+            this.automatedOutgoingGuards.delete(chatId)
+        } else {
+            this.automatedOutgoingGuards.set(chatId, {
+                count: existing.count - 1,
+                expiresAt: existing.expiresAt
+            })
+        }
+
+        return true
     }
 
     private async sendReplyWithSafeMode(msg: Message, text: string, settings: Settings, replyMode: 'quote' | 'plain' = 'quote'): Promise<boolean> {
@@ -731,24 +1009,32 @@ If in doubt, choose [NO_REPLY_NEEDED].
                 }
             }
 
+            let sentMsg: Message;
             // Send with quote (FR-016) - only quote if replyMode is 'quote' AND it's the first message
             if (i === 0 && replyMode === 'quote') {
-                await msg.reply(messageText)
+                this.markAutomatedOutgoing(chatId)
+                sentMsg = await msg.reply(messageText)
             } else {
-                await chat.sendMessage(messageText)
+                this.markAutomatedOutgoing(chatId)
+                sentMsg = await chat.sendMessage(messageText)
             }
 
             log('INFO', `Sent reply ${i + 1}/${messages.length}`)
-        }
 
-        // Update stats
-        try {
-            await incrementStats({
-                messagesSent: messages.length,
-                timeSavedMinutes: 1 // Assume 1 min saved per reply
-            })
-        } catch (statsError) {
-            log('ERROR', `Failed to update stats: ${statsError}`)
+            // Track analytics for sent message
+            try {
+                await analyticsService.trackMessage(
+                    sentMsg.id._serialized,
+                    'sent',
+                    this.normalizeContactId(chatId),
+                    undefined,
+                    messageText,
+                    true,
+                    messageText
+                )
+            } catch (statsError) {
+                log('ERROR', `Failed to update stats: ${statsError}`)
+            }
         }
 
         return true // Successfully sent
@@ -801,31 +1087,36 @@ If in doubt, choose [NO_REPLY_NEEDED].
     // ============ Public API ============
 
     async start(): Promise<void> {
-        if (!this.client) {
-            this.initClient()
+        if (this.startPromise) {
+            return this.startPromise
         }
 
-        log('INFO', 'Starting WhatsApp client...')
-        log('INFO', 'Launching Chromium browser (this may take 30-60 seconds on first run)...')
-        this.status = 'connecting'
+        if (this.status !== 'disconnected' && this.status !== 'error') {
+            log('DEBUG', `Start requested while WhatsApp client is already ${this.status}`)
+            return
+        }
+
+        this.startPromise = this.doStart()
 
         try {
-            await this.client?.initialize()
-            this.isRunning = true
-            log('INFO', 'WhatsApp client initialized successfully')
-        } catch (error) {
-            log('ERROR', `Failed to initialize WhatsApp client: ${error}`)
-            this.status = 'disconnected'
-            throw error
+            await this.startPromise
+        } finally {
+            this.startPromise = null
         }
     }
 
     async stop(): Promise<void> {
-        log('INFO', 'Stopping WhatsApp client...')
-        this.isRunning = false
-        await this.client?.destroy()
-        this.client = null
-        this.status = 'disconnected'
+        if (this.stopPromise) {
+            return this.stopPromise
+        }
+
+        this.stopPromise = this.doStop()
+
+        try {
+            await this.stopPromise
+        } finally {
+            this.stopPromise = null
+        }
     }
 
     getStatus(): ConnectionStatus {
@@ -850,8 +1141,18 @@ If in doubt, choose [NO_REPLY_NEEDED].
         const drafts = await getDbDrafts()
         const draft = drafts.find(d => d.id === draftId)
         if (!draft || !this.client) return false
+        if (draft.status !== 'draft') {
+            log('WARN', `Approval item ${draftId} is skipped and cannot be sent`)
+            return false
+        }
 
         try {
+            const threadState = await threadLifecycleService.getState(draft.contactNumber)
+            if (threadState.status === 'dead') {
+                log('WARN', `Draft ${draftId} belongs to dead thread ${draft.contactNumber}; blocking send`)
+                return false
+            }
+
             const text = editedText || draft.proposedReply
 
             // Note: whatsapp-web.js doesn't provide a reliable way to verify if original message
@@ -867,12 +1168,13 @@ If in doubt, choose [NO_REPLY_NEEDED].
             }
 
             await chat.sendMessage(text)
+            await threadLifecycleService.recordOwnerOutgoing(draft.contactNumber, Date.now())
 
             // ========== CONVERSATION MEMORY: Embed Draft Reply ==========
             try {
                 const settings = await getSettings()
                 if (settings.conversationMemory?.enabled !== false) {
-                    await embedMessage(draft.contactNumber, 'assistant', text)
+                    await embedMessage(draft.contactNumber, 'owner', text)
                 }
             } catch (embedError) {
                 log('WARN', `Failed to embed draft reply: ${embedError}`)
@@ -935,8 +1237,13 @@ If in doubt, choose [NO_REPLY_NEEDED].
         try {
             // Verify draft exists
             const drafts = await getDbDrafts()
-            if (!drafts.find(d => d.id === draftId)) {
+            const draft = drafts.find(d => d.id === draftId)
+            if (!draft) {
                 log('WARN', `Draft ${draftId} not found for editing`)
+                return false
+            }
+            if (draft.status !== 'draft') {
+                log('WARN', `Approval item ${draftId} is skipped and cannot be edited`)
                 return false
             }
             await updateDbDraft(draftId, { proposedReply: newText })
@@ -945,5 +1252,219 @@ If in doubt, choose [NO_REPLY_NEEDED].
             log('ERROR', `Failed to edit draft: ${error}`)
             return false
         }
+    }
+
+    private async doStart(): Promise<void> {
+        if (this.stopPromise) {
+            await this.stopPromise
+        }
+
+        if (!this.client || this.needsClientReset) {
+            await this.recreateClient()
+        }
+
+        log('INFO', 'Starting WhatsApp client...')
+        log('INFO', 'Launching Chromium browser (this may take 30-60 seconds on first run)...')
+        this.status = 'connecting'
+        this.qrCodeDataUrl = null
+        this.connectionProbeId++
+
+        try {
+            await this.client?.initialize()
+            this.isRunning = true
+            this.needsClientReset = false
+            log('INFO', 'WhatsApp client initialized successfully')
+        } catch (error) {
+            this.isRunning = false
+            this.status = 'disconnected'
+            this.needsClientReset = true
+            log('ERROR', `Failed to initialize WhatsApp client: ${error}`)
+            throw error
+        }
+    }
+
+    private async doStop(): Promise<void> {
+        log('INFO', 'Stopping WhatsApp client...')
+        this.isRunning = false
+        this.status = 'disconnected'
+        this.qrCodeDataUrl = null
+        this.needsClientReset = false
+        this.connectionProbeId++
+        this.stopUnreadPolling()
+
+        if (!this.client) {
+            return
+        }
+
+        this.client.removeAllListeners()
+
+        try {
+            await this.client.destroy()
+        } catch (error) {
+            log('WARN', `Failed to destroy WhatsApp client cleanly: ${error}`)
+        } finally {
+            this.client = null
+        }
+    }
+
+    private async recreateClient(): Promise<void> {
+        if (this.client) {
+            this.client.removeAllListeners()
+
+            try {
+                await this.client.destroy()
+            } catch (error) {
+                log('WARN', `Failed to reset previous WhatsApp client cleanly: ${error}`)
+            }
+        }
+
+        this.client = null
+        this.needsClientReset = false
+        this.initClient()
+    }
+
+    private async startConnectionProbe(): Promise<void> {
+        const probeId = ++this.connectionProbeId
+
+        for (let attempt = 1; attempt <= 12; attempt++) {
+            if (probeId !== this.connectionProbeId || !this.client || this.status === 'disconnected') {
+                return
+            }
+
+            try {
+                const state = await this.client.getState().catch(() => null)
+
+                if (state === 'CONNECTED') {
+                    log('INFO', `WhatsApp connection probe succeeded via state=${state}`)
+                    this.markConnected('probe')
+                    return
+                }
+
+                if (state) {
+                    log('DEBUG', `WhatsApp connection probe attempt ${attempt}: state=${state}`)
+                }
+
+                if (attempt >= 3) {
+                    const contacts = await this.client.getContacts().catch(() => null)
+                    if (contacts) {
+                        log('INFO', `WhatsApp connection probe succeeded via contacts (${contacts.length})`)
+                        this.markConnected('probe')
+                        return
+                    }
+                }
+            } catch (error) {
+                log('DEBUG', `WhatsApp connection probe attempt ${attempt} failed: ${error}`)
+            }
+
+            await this.sleep(2000)
+        }
+
+        if (probeId === this.connectionProbeId && this.status === 'connecting') {
+            log('WARN', 'WhatsApp authenticated but readiness probe did not complete; keeping UI in connecting state')
+        }
+    }
+
+    private markConnected(source: 'ready' | 'probe'): void {
+        if (this.status === 'connected') {
+            return
+        }
+
+        log('INFO', source === 'ready'
+            ? 'WhatsApp client is ready!'
+            : 'WhatsApp client marked connected via fallback probe')
+
+        this.status = 'connected'
+        this.connectedAtMs = Date.now()
+        this.qrCodeDataUrl = null
+        this.startUnreadPolling()
+        this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true)
+    }
+
+    private startUnreadPolling(): void {
+        if (this.unreadPollTimer) {
+            return
+        }
+
+        this.unreadPollTimer = setInterval(() => {
+            void this.pollUnreadMessages()
+        }, 4000)
+    }
+
+    private stopUnreadPolling(): void {
+        if (this.unreadPollTimer) {
+            clearInterval(this.unreadPollTimer)
+            this.unreadPollTimer = null
+        }
+    }
+
+    private async pollUnreadMessages(): Promise<void> {
+        if (!this.client || !this.isRunning || this.status !== 'connected') {
+            return
+        }
+
+        try {
+            const settings = await getSettings()
+            const shouldReplyToUnreadBacklog = settings.replyToUnreadBacklog === true
+            const chats = await this.client.getChats()
+            const unreadChats = chats.filter(chat => {
+                if (!chat || !chat.id?._serialized) return false
+                if (chat.id._serialized.includes('@g.us')) return false
+                return (chat.unreadCount || 0) > 0
+            })
+
+            for (const chat of unreadChats) {
+                const unreadCount = Math.max(1, Math.min(chat.unreadCount || 1, 10))
+                const messages = await chat.fetchMessages({ limit: unreadCount + 5 })
+                const unreadMessages = messages
+                    .filter(msg => !msg.fromMe)
+                    .slice(-unreadCount)
+                const eligibleMessages = unreadMessages.filter(msg =>
+                    shouldReplyToUnreadBacklog || this.isUnreadFallbackMessageEligible(msg)
+                )
+
+                for (const msg of eligibleMessages) {
+                    if (!this.registerSeenMessage(msg.id._serialized)) {
+                        continue
+                    }
+
+                    log('DEBUG', `Fallback unread poll captured message ${msg.id._serialized}`)
+                    await this.handleIncomingMessage(msg)
+                }
+            }
+        } catch (error) {
+            log('DEBUG', `Unread polling failed: ${error}`)
+        }
+    }
+
+    private isUnreadFallbackMessageEligible(msg: Message): boolean {
+        const messageTimestampMs = typeof msg.timestamp === 'number' ? msg.timestamp * 1000 : 0
+
+        if (!messageTimestampMs || !this.connectedAtMs) {
+            return false
+        }
+
+        return messageTimestampMs >= this.connectedAtMs
+    }
+
+    private registerSeenMessage(messageId: string): boolean {
+        if (!messageId) {
+            return false
+        }
+
+        if (this.seenMessageIds.has(messageId)) {
+            return false
+        }
+
+        this.seenMessageIds.add(messageId)
+        this.seenMessageOrder.push(messageId)
+
+        if (this.seenMessageOrder.length > 2000) {
+            const oldest = this.seenMessageOrder.shift()
+            if (oldest) {
+                this.seenMessageIds.delete(oldest)
+            }
+        }
+
+        return true
     }
 }
