@@ -4,9 +4,9 @@ import { app } from 'electron'
 import { join } from 'path'
 import * as qrcode from 'qrcode'
 import { log } from './logger'
-import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, saveMessageContext, getMessageContext } from './db'
+import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addDbDraft, removeDraft as removeDbDraft, updateDraft as updateDbDraft, getMessageContext } from './db'
 import { generateAIReply } from './ai-engine'
-import { analyzeMedia } from './services/multimodal.service'
+import { analyzeMedia, createMultimodalAttachment, type MultimodalAttachment } from './services/multimodal.service'
 import { SmartQueueService } from './services/queue.service'
 import { embedMessage, recallMemory, getRecentHistory } from './services/conversation-memory.service'
 import { conversationJudgeService } from './services/conversation-judge.service'
@@ -23,6 +23,11 @@ type ReplyEligibility = {
     shouldReply: boolean
     reason?: string
     surfaceInUi?: boolean
+}
+
+type BufferedMessage = Message & {
+    _multimodalContext?: string
+    _multimodalAttachments?: MultimodalAttachment[]
 }
 
 export class WhatsAppClient {
@@ -327,6 +332,7 @@ export class WhatsAppClient {
 
             // MULTIMODAL HANDLING
             let multimodalContext = ''
+            const multimodalAttachments: MultimodalAttachment[] = []
             if (msg.hasMedia) {
                 try {
                     const media = await msg.downloadMedia()
@@ -335,46 +341,21 @@ export class WhatsAppClient {
 
                         // Audio Handling
                         if (settings.voiceEnabled && (mime.includes('audio') || mime.includes('ogg'))) {
-                            log('INFO', 'Processing Voice Note...')
-                            const analysis = await analyzeMedia('audio', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[VOICE NOTE TRANSCRIPTION]: "${analysis}"`
-                                msg.body = `(Sent a Voice Note: "${analysis}")`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Sticker Handling (separate from images - may be animated)
-                        if (settings.visionEnabled && msg.type === 'sticker') {
-                            log('INFO', 'Processing Sticker (may be animated)...')
-                            const analysis = await analyzeMedia('sticker', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[STICKER ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent a Sticker: ${analysis})` : `(Sent a Sticker: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Image Handling (non-sticker images)
-                        if (settings.visionEnabled && msg.type !== 'sticker' && mime.includes('image')) {
-                            log('INFO', 'Processing Image...')
-                            const analysis = await analyzeMedia('image', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[IMAGE ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent an Image: ${analysis})` : `(Sent an Image: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
-                        }
-
-                        // Video Handling
-                        if (settings.visionEnabled && (mime.includes('video'))) {
-                            log('INFO', 'Processing Video...')
-                            const analysis = await analyzeMedia('video', media.data, mime)
-                            if (analysis) {
-                                multimodalContext = `[VIDEO ANALYSIS]: "${analysis}"`
-                                msg.body = msg.body ? `${msg.body} \n(Sent a Video: ${analysis})` : `(Sent a Video: ${analysis})`
-                                await saveMessageContext(msg.id._serialized, analysis)
-                            }
+                            log('INFO', 'Queued Voice Note for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('audio', media.data, mime))
+                            multimodalContext = '[VOICE NOTE ATTACHMENT]'
+                        } else if (settings.visionEnabled && msg.type === 'sticker') {
+                            log('INFO', 'Queued Sticker for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('sticker', media.data, mime))
+                            multimodalContext = '[STICKER ATTACHMENT]'
+                        } else if (settings.visionEnabled && msg.type !== 'sticker' && mime.includes('image')) {
+                            log('INFO', 'Queued Image for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('image', media.data, mime))
+                            multimodalContext = '[IMAGE ATTACHMENT]'
+                        } else if (settings.visionEnabled && mime.includes('video')) {
+                            log('INFO', 'Queued Video for direct Gemini reply')
+                            multimodalAttachments.push(createMultimodalAttachment('video', media.data, mime))
+                            multimodalContext = '[VIDEO ATTACHMENT]'
                         }
                     }
                 } catch (mediaError) {
@@ -385,8 +366,9 @@ export class WhatsAppClient {
             // ENQUEUE: Push to Smart Aggregation Queue
             // using msg.from (phone number) as the unique key
             // We attach the context to the message object (hacky but works for now)
-            // @ts-ignore
-            msg._multimodalContext = multimodalContext
+            const bufferedMsg = msg as BufferedMessage
+            bufferedMsg._multimodalContext = multimodalContext
+            bufferedMsg._multimodalAttachments = multimodalAttachments
 
             // If this is a NEW queue (not adding to existing), clear any stale owner context
             // This prevents old owner messages from being applied to new customer queries
@@ -464,22 +446,30 @@ export class WhatsAppClient {
             }
 
             // Combine message bodies with newlines to form a coherent thought
-            const combinedQuery = messages.map(m => m.body).join('\n')
+            const combinedQuery = messages
+                .map(m => m.body.trim())
+                .filter(Boolean)
+                .join('\n')
+            const effectiveQuery = combinedQuery || '(Media-only message)'
 
             // Combine multimodal contexts
-            // @ts-ignore
-            const combinedMultimodal = messages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
+            const bufferedMessages = messages as BufferedMessage[]
+            const combinedMultimodal = bufferedMessages.map(m => m._multimodalContext).filter(Boolean).join('\n\n')
+            const combinedAttachments = bufferedMessages.flatMap(m => m._multimodalAttachments || [])
+            const judgeInput = combinedMultimodal
+                ? (combinedQuery ? `${combinedQuery}\n${combinedMultimodal}` : combinedMultimodal)
+                : effectiveQuery
             const batchTimestamp = typeof lastMsg.timestamp === 'number' ? lastMsg.timestamp * 1000 : Date.now()
             const existingThreadState = await threadLifecycleService.getState(contactNumber)
 
             await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp)
 
-            log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${combinedQuery.substring(0, 50)}..."`)
+            log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`)
 
             // ========== CONVERSATION MEMORY: Embed User Message ==========
             if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
                 try {
-                    await embedMessage(contactNumber, 'user', combinedQuery, combinedMultimodal || undefined)
+                    await embedMessage(contactNumber, 'user', effectiveQuery, combinedMultimodal || undefined)
                 } catch (embedError) {
                     log('WARN', `Failed to embed user message: ${embedError}`)
                 }
@@ -570,7 +560,7 @@ export class WhatsAppClient {
             }
 
             const judgeResult = await conversationJudgeService.judge({
-                currentIncomingBatch: combinedQuery,
+                currentIncomingBatch: judgeInput,
                 currentIncomingAt: batchTimestamp,
                 recentThreadHistory: history,
                 ownerReplyHistory,
@@ -591,7 +581,7 @@ export class WhatsAppClient {
                     contactName,
                     contactNumber,
                     originalMessageId: lastMsg.id._serialized,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     reason: judgeResult.handoverReason || 'Dead thread blocked automation',
                     messageCount: messages.length,
                     judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -608,7 +598,7 @@ export class WhatsAppClient {
                     contactName,
                     contactNumber,
                     originalMessageId: lastMsg.id._serialized,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     reason: judgeResult.handoverReason || 'Paused thread blocked automation',
                     messageCount: messages.length,
                     judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -628,7 +618,7 @@ export class WhatsAppClient {
                     contactName,
                     contactNumber,
                     originalMessageId: lastMsg.id._serialized,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     reason: judgeResult.handoverReason || 'Judge blocked auto-reply',
                     messageCount: messages.length,
                     judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -645,6 +635,7 @@ export class WhatsAppClient {
                 systemPrompt: settings.systemPrompt,
                 history,
                 multimodalContext: combinedMultimodal,
+                multimodalAttachments: combinedAttachments,
                 styleContext,
                 contactId: contactNumber,
                 contactName,
@@ -661,7 +652,7 @@ export class WhatsAppClient {
                     contactName,
                     contactNumber,
                     originalMessageId: lastMsg.id._serialized,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     reason: 'Empty AI Response',
                     messageCount: messages.length,
                     judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -687,7 +678,7 @@ export class WhatsAppClient {
                     contactName,
                     contactNumber,
                     originalMessageId: lastMsg.id._serialized,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     proposedReply: reply.text,
                     sentiment: reply.sentiment,
                     isHandover: shouldPauseThread || false,
@@ -719,7 +710,7 @@ export class WhatsAppClient {
                         contactName,
                         contactNumber,
                         originalMessageId: lastMsg.id._serialized,
-                        query: combinedQuery,
+                        query: effectiveQuery,
                         proposedReply: reply.text,
                         reason: 'Owner intercepted during send',
                         messageCount: messages.length,
@@ -736,7 +727,7 @@ export class WhatsAppClient {
                     id: `activity_${Date.now()}`,
                     contact: contactName,
                     time: timeStr,
-                    query: combinedQuery,
+                    query: effectiveQuery,
                     response: reply.text,
                     timestamp: Date.now()
                 })

@@ -36,9 +36,9 @@ const fs = require("fs");
 const generativeAi = require("@google/generative-ai");
 const whatsappWeb_js = require("whatsapp-web.js");
 const qrcode = require("qrcode");
+const google$2 = require("@ai-sdk/google");
 const groq$1 = require("@ai-sdk/groq");
 const ai = require("ai");
-const google$1 = require("@ai-sdk/google");
 function _interopNamespaceDefault(e) {
   const n = Object.create(null, { [Symbol.toStringTag]: { value: "Module" } });
   if (e) {
@@ -806,13 +806,6 @@ async function seedDatabase() {
   };
   await db2.write();
 }
-async function saveMessageContext(messageId, description) {
-  const db2 = getDb();
-  await db2.read();
-  if (!db2.data.messageContexts) db2.data.messageContexts = {};
-  db2.data.messageContexts[messageId] = description;
-  await db2.write();
-}
 async function getMessageContext(messageId) {
   const db2 = getDb();
   await db2.read();
@@ -869,7 +862,6 @@ const db$3 = /* @__PURE__ */ Object.freeze(/* @__PURE__ */ Object.defineProperty
   initDatabase,
   removeDocument,
   removeDraft,
-  saveMessageContext,
   saveSettings,
   saveStats,
   saveStyleProfile,
@@ -3342,7 +3334,168 @@ function registerIpcHandlers(whatsappClient) {
     }
   });
 }
+let google$1 = null;
+function getGoogle$1() {
+  if (!google$1) {
+    const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || "";
+    if (!apiKey) {
+      log("WARN", "No GEMINI_API_KEY found (Local Dev). Multimodal features may fail if not licensed.");
+    }
+    google$1 = google$2.createGoogleGenerativeAI({ apiKey });
+  }
+  return google$1;
+}
+function getAttachmentLabel(mode) {
+  switch (mode) {
+    case "audio":
+      return "Voice note or audio clip";
+    case "video":
+      return "Video attachment";
+    case "sticker":
+      return "Sticker attachment";
+    case "image":
+    default:
+      return "Image attachment";
+  }
+}
+function sanitizeMediaType(mimeType) {
+  return (mimeType.split(";")[0] || mimeType).trim();
+}
+function createMultimodalAttachment(mode, base64Data, mimeType) {
+  return {
+    mode,
+    data: base64Data,
+    mediaType: sanitizeMediaType(mimeType),
+    label: getAttachmentLabel(mode)
+  };
+}
+function toUserContentPart(attachment) {
+  return {
+    type: "file",
+    data: attachment.data,
+    mediaType: attachment.mediaType
+  };
+}
+function buildMultimodalUserContent(prompt, attachments) {
+  const content = [{ type: "text", text: prompt }];
+  attachments.forEach((attachment, index2) => {
+    content.push({
+      type: "text",
+      text: `Attachment ${index2 + 1}: ${attachment.label}`
+    });
+    content.push(toUserContentPart(attachment));
+  });
+  return content;
+}
+async function analyzeMedia(mode, base64Data, mimeType) {
+  try {
+    const settings = await getSettings();
+    const { licenseKey, licenseStatus } = settings;
+    const attachment = createMultimodalAttachment(mode, base64Data, mimeType);
+    let prompt = "";
+    if (mode === "audio") {
+      prompt = "Transcribe this audio message exactly as spoken. If it contains a question or request, summarize the intent at the end in brackets [Intent: ...].";
+    } else if (mode === "video") {
+      prompt = "Describe this video. If there is speech, transcribe it. If there is visual action, describe it naturally.";
+    } else if (mode === "sticker") {
+      prompt = `Analyze this sticker for conversational context. This may be an ANIMATED sticker (like a GIF).
+
+First, identify the STICKER TYPE:
+- REACTION: An emotional reaction sticker (expressing laughter, shock, approval, etc.)
+- MEME: A meme-based sticker shared for humor
+- CHARACTER: A character/mascot sticker expressing something specific
+- CUSTOM: A custom/personalized sticker
+- OTHER: Anything else
+
+Then provide:
+1. [TYPE]: One of the above
+2. [EMOTION]: What emotion or reaction is this sticker conveying? (e.g., "laughing hard", "shocked", "approval", "sarcasm")
+3. [INTENT]: Why was this sent? (e.g., "reacting to something funny", "expressing agreement", "being playful")
+
+If it's animated, describe what the animation shows (e.g., "character laughing and falling over").
+Be concise. Focus on the EMOTIONAL INTENT, not the literal visual description.`;
+    } else {
+      prompt = `Analyze this image for conversational context. Your task is to help me respond appropriately in a chat.
+
+First, identify the IMAGE TYPE:
+- MEME: A joke/relatable image shared for humor or mood (e.g., reaction images, funny screenshots, relatable content)
+- PRODUCT: A product photo or screenshot (e.g., someone asking about an item)
+- SCREENSHOT: A screenshot of text/conversation/app
+- SELFIE: A personal photo
+- OTHER: Anything else
+
+Then provide:
+1. [TYPE]: One of the above
+2. [INTENT]: Why was this shared? (e.g., "sharing a joke", "asking about availability", "showing off")
+3. [CONTEXT]: If it's a meme/joke, what's the humor? If it's a product, what is it? If there's text, transcribe it.
+
+Be concise. Focus on INTENT over literal visual description.`;
+    }
+    const content = buildMultimodalUserContent(prompt, [attachment]);
+    log("DEBUG", `[Multimodal] Sending payload: ${attachment.mediaType} (${base64Data.length} chars)`);
+    let output = "";
+    if (licenseStatus === "active" && licenseKey) {
+      log("INFO", "[Multimodal] Using Gatekeeper (Licensed) via fetch");
+      const GATEKEEPER_URL = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
+      try {
+        const response = await fetch(`${GATEKEEPER_URL}/chat`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${licenseKey}`
+          },
+          body: JSON.stringify({
+            model: "gemini-2.5-flash-lite",
+            messages: [
+              { role: "user", content }
+            ]
+          })
+        });
+        if (!response.ok) {
+          const errorText = await response.text();
+          log("ERROR", `[Multimodal] Gatekeeper request failed: ${response.status} - ${errorText}`);
+          throw new Error(`Gatekeeper Error: ${response.status}`);
+        }
+        const data = await response.json();
+        output = data.text || "";
+      } catch (gkError) {
+        log("ERROR", `[Multimodal] Gatekeeper call failed: ${gkError}. Falling back to local Google.`);
+        const googleProvider = getGoogle$1();
+        if (!googleProvider) {
+          log("WARN", "Google AI provider not initialized for local fallback");
+          return null;
+        }
+        const result = await ai.generateText({
+          model: googleProvider("gemini-2.5-flash-lite"),
+          messages: [{ role: "user", content }]
+        });
+        output = result.text;
+      }
+    } else {
+      const googleProvider = getGoogle$1();
+      if (!googleProvider) {
+        log("WARN", "Google AI provider not initialized for local fallback");
+        return null;
+      }
+      const result = await ai.generateText({
+        model: googleProvider("gemini-2.5-flash-lite"),
+        messages: [{ role: "user", content }]
+      });
+      output = result.text;
+    }
+    log("AI", `[Multimodal] ${mode.toUpperCase()} Analysis Result:
+${output}`);
+    return output;
+  } catch (error) {
+    log("ERROR", `Multimodal analysis failed (${mode}): ${error}`);
+    return null;
+  }
+}
 let groq = null;
+let google = null;
+const DEFAULT_TEXT_MODEL = "moonshotai/kimi-k2-instruct-0905";
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+const DEFAULT_GEMINI_MULTIMODAL_MODEL = "gemini-2.5-flash-lite";
 function getGroq() {
   if (!groq) {
     const apiKey = process.env.GROQ_API_KEY || "";
@@ -3355,9 +3508,31 @@ function getGroq() {
   }
   return groq;
 }
-async function generateModelText(systemPrompt, userPrompt) {
+function getGoogle() {
+  if (!google) {
+    const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || "";
+    if (!apiKey) {
+      log("WARN", "No GEMINI_API_KEY found in .env.local");
+    } else {
+      log("INFO", `Gemini API key loaded (${apiKey.substring(0, 8)}...)`);
+    }
+    google = google$2.createGoogleGenerativeAI({ apiKey });
+  }
+  return google;
+}
+async function generateTextOnly(systemPrompt, userPrompt, conversationHistory) {
   const settings = await getSettings();
   const { licenseKey, licenseStatus } = settings;
+  const messages = [
+    { role: "system", content: systemPrompt }
+  ];
+  if (conversationHistory && conversationHistory.length > 0) {
+    for (const msg of conversationHistory) {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+  } else {
+    messages.push({ role: "user", content: userPrompt });
+  }
   if (licenseStatus === "active" && licenseKey) {
     const gatekeeperUrl = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
     try {
@@ -3368,11 +3543,9 @@ async function generateModelText(systemPrompt, userPrompt) {
           Authorization: `Bearer ${licenseKey}`
         },
         body: JSON.stringify({
-          model: "moonshotai/kimi-k2-instruct-0905",
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt }
-          ]
+          model: DEFAULT_TEXT_MODEL,
+          messages,
+          temperature: 0.75
         })
       });
       if (!response.ok) {
@@ -3386,12 +3559,79 @@ async function generateModelText(systemPrompt, userPrompt) {
       log("ERROR", `Gatekeeper call failed: ${error}. Falling back to local Groq.`);
     }
   }
+  const aiMessages = conversationHistory && conversationHistory.length > 0 ? conversationHistory.map((m) => ({ role: m.role, content: m.content })) : [{ role: "user", content: userPrompt }];
   const result = await ai.generateText({
-    model: getGroq()("llama-3.3-70b-versatile"),
+    model: getGroq()(DEFAULT_GROQ_MODEL),
     system: systemPrompt,
-    messages: [{ role: "user", content: userPrompt }]
+    messages: aiMessages,
+    temperature: 0.75
   });
   return result.text;
+}
+async function generateGeminiMultimodalText(systemPrompt, userPrompt, attachments, conversationHistory) {
+  const settings = await getSettings();
+  const { licenseKey, licenseStatus } = settings;
+  const gatekeeperUrl = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
+  const promptText = [
+    "Draft the next WhatsApp reply to the contact.",
+    userPrompt.trim() ? `Contact text or caption:
+${userPrompt}` : "The contact did not include any text or caption. Base the reply on the attached media.",
+    "Use the attached media directly. Do not ask another model to interpret it."
+  ].join("\n\n");
+  const messages = [{ role: "system", content: systemPrompt }];
+  if (conversationHistory && conversationHistory.length > 0) {
+    messages.push(
+      ...conversationHistory.slice(0, -1).map((message) => ({
+        role: message.role,
+        content: message.content
+      }))
+    );
+  }
+  messages.push({
+    role: "user",
+    content: buildMultimodalUserContent(promptText, attachments)
+  });
+  if (licenseStatus === "active" && licenseKey) {
+    try {
+      const response = await fetch(`${gatekeeperUrl}/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${licenseKey}`
+        },
+        body: JSON.stringify({
+          model: DEFAULT_GEMINI_MULTIMODAL_MODEL,
+          messages
+        })
+      });
+      if (!response.ok) {
+        const errorText = await response.text();
+        log("ERROR", `Gatekeeper multimodal request failed: ${response.status} - ${errorText}`);
+        throw new Error(`Gatekeeper Error: ${response.status}`);
+      }
+      const data = await response.json();
+      return data.text || "";
+    } catch (error) {
+      log("ERROR", `Gatekeeper multimodal call failed: ${error}. Falling back to local Gemini.`);
+    }
+  }
+  const result = await ai.generateText({
+    model: getGoogle()(DEFAULT_GEMINI_MULTIMODAL_MODEL),
+    messages
+  });
+  return result.text;
+}
+async function generateModelText(systemPrompt, userPrompt, options = {}) {
+  const attachments = options.multimodalAttachments || [];
+  if (attachments.length > 0) {
+    return generateGeminiMultimodalText(
+      systemPrompt,
+      userPrompt,
+      attachments,
+      options.conversationHistory
+    );
+  }
+  return generateTextOnly(systemPrompt, userPrompt, options.conversationHistory);
 }
 function countWords(text) {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -3407,36 +3647,109 @@ function isTransactionalOrRequest(text) {
   const lowerText = text.toLowerCase();
   return /(price|cost|how much|available|stock|order|buy|purchase|send|share|help|need|want|looking for|tell me|explain|where|when|can you|could you|would you|please)/.test(lowerText);
 }
-function shouldPreferShortAcknowledgement(userMessage, sentiment) {
+function hasOpinionOrStance(text) {
+  const opinionWords = [
+    "mad",
+    "crazy",
+    "wild",
+    "sad",
+    "bad",
+    "good",
+    "love",
+    "hate",
+    "true",
+    "false",
+    "real",
+    "fake",
+    "unrealistic",
+    "terrible",
+    "amazing",
+    "beautiful",
+    "ugly",
+    "wrong",
+    "right",
+    "stupid",
+    "smart",
+    "funny",
+    "scary",
+    "annoying",
+    "ridiculous",
+    "disgusting",
+    "people",
+    "always",
+    "never",
+    "everyone",
+    "nobody",
+    "think",
+    "agree",
+    "disagree",
+    "wish",
+    "hope",
+    "feel",
+    "believe"
+  ];
+  return opinionWords.some((word) => {
+    const regex = new RegExp(`\\b${word}\\b`, "i");
+    return regex.test(text);
+  });
+}
+function getReplyMode(userMessage, sentiment, ownerReplyHistory) {
   const lowerText = userMessage.toLowerCase().trim();
-  if (!lowerText || sentiment !== "low" || hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
-    return false;
+  if (!lowerText || sentiment !== "low") {
+    return "full";
+  }
+  if (hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
+    return "full";
+  }
+  if (hasOpinionOrStance(lowerText)) {
+    return ownerReplyHistory.length > 0 ? "conversational" : "full";
   }
   const wordCount = countWords(lowerText);
-  const casualSignals = [
+  const pureReactions = [
     "lol",
     "loll",
     "lmao",
     "lmfao",
     "haha",
     "hehe",
+    "hihi",
+    "ok",
+    "okay",
+    "k",
+    "kk",
+    "alright",
+    "aight",
     "oh",
     "ohh",
-    "omg",
+    "ohhh",
+    "hmm",
+    "hmmm",
+    "ah",
+    "ahh",
+    "nice",
+    "cool",
+    "bet",
     "wow",
-    "crazy",
-    "wild",
+    "omg",
     "damn",
-    "bro",
-    "bruh",
+    "sheesh",
     "fr",
-    "nah",
-    "idk",
-    "i don't know",
-    "saw it online",
-    "took it"
+    "ikr",
+    "smh",
+    "nah"
   ];
-  return wordCount <= 6 || wordCount <= 14 && casualSignals.some((signal) => lowerText.includes(signal));
+  if (wordCount <= 2) {
+    const words = lowerText.replace(/[^\w\s]/g, "").split(/\s+/).filter(Boolean);
+    const allReactions = words.every((w) => pureReactions.includes(w));
+    if (allReactions) return "short_ack";
+  }
+  if (wordCount <= 6 && ownerReplyHistory.length > 0) {
+    return "conversational";
+  }
+  if (wordCount <= 3) {
+    return "short_ack";
+  }
+  return "full";
 }
 function isOverreachingForShortAck(reply) {
   const trimmed = reply.trim();
@@ -3501,6 +3814,7 @@ async function generateAIReply(request) {
     systemPrompt = "",
     history = [],
     multimodalContext,
+    multimodalAttachments = [],
     styleContext,
     judgeResult,
     threadState,
@@ -3517,7 +3831,7 @@ async function generateAIReply(request) {
       getCatalog()
     ]);
     const sentiment = detectSentiment(userMessage);
-    const prefersShortAck = shouldPreferShortAcknowledgement(userMessage, sentiment);
+    const replyMode = getReplyMode(userMessage, sentiment, ownerReplyHistory);
     const { botName, currency, edition } = settings;
     const profile = settings.businessProfile;
     const styleBlock = buildStyleBlock(styleContext, judgeResult);
@@ -3531,15 +3845,24 @@ ${catalog.map((c) => `- ${c.name} (${currency}${c.price.toLocaleString()}): ${c.
 ${context.join("\n\n")}
 --- END KNOWLEDGE ---
 ` : "";
-    const historyBlock = history.length > 0 ? `
---- RECENT THREAD HISTORY ---
-${history.map((item) => `${item.role === "user" ? "Contact" : "Prior reply"}: ${item.content}`).join("\n")}
---- END THREAD HISTORY ---
+    const historyLines = [];
+    for (const item of history) {
+      if (item.role === "user") {
+        historyLines.push(`[Contact]: ${item.content}`);
+      } else {
+        historyLines.push(`[YOUR OWN REPLY]: ${item.content}`);
+      }
+    }
+    const historyBlock = historyLines.length > 0 ? `
+--- CONVERSATION THREAD ---
+${historyLines.join("\n")}
+--- END CONVERSATION THREAD ---
 ` : "";
     const ownerHistoryBlock = ownerReplyHistory.length > 0 ? `
---- OWNER REPLY HISTORY ---
-${ownerReplyHistory.slice(0, 5).map((message) => `- ${message}`).join("\n")}
---- END OWNER REPLY HISTORY ---
+--- YOUR RECENT MESSAGES (GROUND TRUTH — THIS IS HOW YOU TALK) ---
+${ownerReplyHistory.slice(0, 5).map((message) => `> ${message}`).join("\n")}
+IMPORTANT: The messages above are real messages YOU sent in this thread. Study them. Your next reply MUST match their tone, energy, length, vocabulary, and vibe. They are your #1 style reference.
+--- END YOUR RECENT MESSAGES ---
 ` : "";
     const multimodalBlock = multimodalContext ? `
 --- MEDIA CONTEXT ---
@@ -3571,6 +3894,7 @@ Description: ${profile.description || "None"}
 You are the owner of this WhatsApp account.
 Write exactly like the owner would write.
 Do not present yourself as an AI.
+Your MOST IMPORTANT reference for how to write is the conversation thread and your own recent messages. Clone your own energy.
 ` : `
 You are ${botName}, a helpful AI assistant working for ${profile.name || "the owner"}.
 ${profileBlock}
@@ -3583,20 +3907,28 @@ Do not mention uncertainty, drafting, or internal rules.
 ` : `
 This output will be sent automatically if it passes runtime checks.
 `;
-    const situationalGuidanceBlock = prefersShortAck ? `
-CASUAL REACTION MODE:
-- The incoming message is a casual update or reaction, not a request for help.
-- Prefer a short acknowledgement over a follow-up question.
-- Keep it to 2 to 6 words when possible.
-- Do not introduce a new topic.
-- Do not interrogate the contact.
-- Match the energy lightly and naturally.
-Examples:
-- Incoming: "I don't know saw it online and I took it"
-  Better reply: "ohh loll"
-- Incoming: "lmaoo that's crazy"
-  Better reply: "nah fr"
-` : "";
+    let situationalGuidanceBlock = "";
+    if (replyMode === "short_ack") {
+      situationalGuidanceBlock = `
+MINIMAL REACTION MODE:
+- This is a standalone reaction with no real content to engage with.
+- Reply with 1-4 words maximum. A reaction, not a conversation.
+- No questions. No new topics. No advice.
+- Examples: "lol", "fr", "😂", "bet"
+`;
+    } else if (replyMode === "conversational") {
+      situationalGuidanceBlock = `
+CONVERSATIONAL MODE:
+- This is casual mid-conversation banter.
+- Reply naturally like a friend would — 1 to 2 sentences max.
+- Match the energy and length of YOUR recent messages in this thread.
+- Add your own take or reaction. Do NOT just agree or echo what they said.
+- Bring personality. Look at your own recent messages in this thread and keep that same energy.
+- Do NOT parrot their words back. Say something DIFFERENT that shows you have your own perspective.
+- No questions unless the conversation naturally calls for one.
+- No assistant-speak. No motivational quotes. No over-explaining.
+`;
+    }
     const fullSystemPrompt = [
       systemPrompt,
       baseIdentityPrompt,
@@ -3616,21 +3948,26 @@ ${customInstructions}
       situationalGuidanceBlock,
       `
 FINAL RULES:
-1. Produce only the reply text.
+1. Produce only the reply text. Nothing else.
 2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
-3. No fake empathy padding. Be human, direct, and grounded.
-4. Mirror slang, cadence, or emoji only when supported by the style profile, judge cues, or thread history.
-5. If session state is continuing or unresolved, write like the thread is already in motion. Do not restart the conversation.
+3. No fake empathy. No motivational padding. Be human, direct, and grounded.
+4. CRITICAL: Look at the messages labeled [YOUR OWN REPLY] in the conversation thread. Those are how you ACTUALLY talk. Match that energy exactly — same length, same slang, same vibe. They are your ground truth.
+5. If session state is continuing or unresolved, write like the thread is already in motion. No greeting. No reset.
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
-7. Stay concise unless the contact clearly needs more detail.
+7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
-9. If the contact did not ask a question or request something, do not force a follow-up question.
-10. For short casual messages, prefer a reaction or acknowledgement instead of digging for more.
+9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
+10. Do NOT end with a question unless the contact explicitly needs help with something.
+11. Never say "same here" or repeat what the contact just said. Bring your own perspective.
 `
     ].join("\n");
-    const textResponse = await generateModelText(fullSystemPrompt, userMessage);
+    const conversationMessages = buildConversationMessages(history, userMessage);
+    const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
+      multimodalAttachments,
+      conversationHistory: conversationMessages
+    });
     let cleanedResponse = textResponse.trim();
-    if (prefersShortAck && isOverreachingForShortAck(cleanedResponse)) {
+    if (replyMode === "short_ack" && isOverreachingForShortAck(cleanedResponse)) {
       cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse);
     }
     cleanedResponse = cleanedResponse.trim();
@@ -3639,9 +3976,9 @@ FINAL RULES:
     }
     const productIntent = detectProductIntent(userMessage);
     if (edition === "personal" && request.contactId) {
-      log("AI", `Generated ${deliveryMode} reply for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
+      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
     } else {
-      log("AI", `Generated ${deliveryMode} reply (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
+      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
     }
     return {
       text: cleanedResponse,
@@ -3652,6 +3989,17 @@ FINAL RULES:
     log("ERROR", `AI generation failed: ${error}`);
     return null;
   }
+}
+function buildConversationMessages(history, currentMessage) {
+  const messages = [];
+  for (const item of history.slice(-10)) {
+    messages.push({
+      role: item.role === "user" ? "user" : "assistant",
+      content: item.content
+    });
+  }
+  messages.push({ role: "user", content: currentMessage });
+  return messages;
 }
 function detectSentiment(text) {
   const lowerText = text.toLowerCase();
@@ -3677,139 +4025,6 @@ function detectProductIntent(text) {
     }
   }
   return void 0;
-}
-let google = null;
-function getGoogle() {
-  if (!google) {
-    const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY || "";
-    if (!apiKey) {
-      log("WARN", "No GEMINI_API_KEY found (Local Dev). Multimodal features may fail if not licensed.");
-    }
-    google = google$1.createGoogleGenerativeAI({ apiKey });
-  }
-  return google;
-}
-async function analyzeMedia(mode, base64Data, mimeType) {
-  try {
-    const settings = await getSettings();
-    const { licenseKey, licenseStatus } = settings;
-    const cleanMime = (mimeType.split(";")[0] || mimeType).trim();
-    let prompt = "";
-    if (mode === "audio") {
-      prompt = "Transcribe this audio message exactly as spoken. If it contains a question or request, summarize the intent at the end in brackets [Intent: ...].";
-    } else if (mode === "video") {
-      prompt = "Describe this video. If there is speech, transcribe it. If there is visual action, describe it naturally.";
-    } else if (mode === "sticker") {
-      prompt = `Analyze this sticker for conversational context. This may be an ANIMATED sticker (like a GIF).
-
-First, identify the STICKER TYPE:
-- REACTION: An emotional reaction sticker (expressing laughter, shock, approval, etc.)
-- MEME: A meme-based sticker shared for humor
-- CHARACTER: A character/mascot sticker expressing something specific
-- CUSTOM: A custom/personalized sticker
-- OTHER: Anything else
-
-Then provide:
-1. [TYPE]: One of the above
-2. [EMOTION]: What emotion or reaction is this sticker conveying? (e.g., "laughing hard", "shocked", "approval", "sarcasm")
-3. [INTENT]: Why was this sent? (e.g., "reacting to something funny", "expressing agreement", "being playful")
-
-If it's animated, describe what the animation shows (e.g., "character laughing and falling over").
-Be concise. Focus on the EMOTIONAL INTENT, not the literal visual description.`;
-    } else {
-      prompt = `Analyze this image for conversational context. Your task is to help me respond appropriately in a chat.
-
-First, identify the IMAGE TYPE:
-- MEME: A joke/relatable image shared for humor or mood (e.g., reaction images, funny screenshots, relatable content)
-- PRODUCT: A product photo or screenshot (e.g., someone asking about an item)
-- SCREENSHOT: A screenshot of text/conversation/app
-- SELFIE: A personal photo
-- OTHER: Anything else
-
-Then provide:
-1. [TYPE]: One of the above
-2. [INTENT]: Why was this shared? (e.g., "sharing a joke", "asking about availability", "showing off")
-3. [CONTEXT]: If it's a meme/joke, what's the humor? If it's a product, what is it? If there's text, transcribe it.
-
-Be concise. Focus on INTENT over literal visual description.`;
-    }
-    const content = [{ type: "text", text: prompt }];
-    if (mode === "image") {
-      content.push({
-        type: "image",
-        image: base64Data
-      });
-    } else if (mode === "sticker") {
-      content.push({
-        type: "image",
-        image: base64Data,
-        mimeType: cleanMime
-      });
-    } else {
-      content.push({
-        type: "file",
-        data: base64Data,
-        mimeType: cleanMime
-      });
-    }
-    log("DEBUG", `[Multimodal] Sending payload: ${cleanMime} (${base64Data.length} chars)`);
-    let output = "";
-    if (licenseStatus === "active" && licenseKey) {
-      log("INFO", "[Multimodal] Using Gatekeeper (Licensed) via fetch");
-      const GATEKEEPER_URL = process.env.GATEKEEPER_URL || "http://127.0.0.1:3000/api";
-      try {
-        const response = await fetch(`${GATEKEEPER_URL}/chat`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${licenseKey}`
-          },
-          body: JSON.stringify({
-            model: "gemini-2.5-flash-lite",
-            messages: [
-              { role: "user", content }
-            ]
-          })
-        });
-        if (!response.ok) {
-          const errorText = await response.text();
-          log("ERROR", `[Multimodal] Gatekeeper request failed: ${response.status} - ${errorText}`);
-          throw new Error(`Gatekeeper Error: ${response.status}`);
-        }
-        const data = await response.json();
-        output = data.text || "";
-      } catch (gkError) {
-        log("ERROR", `[Multimodal] Gatekeeper call failed: ${gkError}. Falling back to local Google.`);
-        const googleProvider = getGoogle();
-        if (!googleProvider) {
-          log("WARN", "Google AI provider not initialized for local fallback");
-          return null;
-        }
-        const result = await ai.generateText({
-          model: googleProvider("gemini-2.5-flash-lite"),
-          messages: [{ role: "user", content }]
-        });
-        output = result.text;
-      }
-    } else {
-      const googleProvider = getGoogle();
-      if (!googleProvider) {
-        log("WARN", "Google AI provider not initialized for local fallback");
-        return null;
-      }
-      const result = await ai.generateText({
-        model: googleProvider("gemini-2.5-flash-lite"),
-        messages: [{ role: "user", content }]
-      });
-      output = result.text;
-    }
-    log("AI", `[Multimodal] ${mode.toUpperCase()} Analysis Result:
-${output}`);
-    return output;
-  } catch (error) {
-    log("ERROR", `Multimodal analysis failed (${mode}): ${error}`);
-    return null;
-  }
 }
 class SmartQueueService {
   buffers = /* @__PURE__ */ new Map();
@@ -4985,56 +5200,37 @@ class WhatsAppClient {
         msg.body
       );
       let multimodalContext = "";
+      const multimodalAttachments = [];
       if (msg.hasMedia) {
         try {
           const media = await msg.downloadMedia();
           if (media) {
             const mime = media.mimetype;
             if (settings.voiceEnabled && (mime.includes("audio") || mime.includes("ogg"))) {
-              log("INFO", "Processing Voice Note...");
-              const analysis = await analyzeMedia("audio", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[VOICE NOTE TRANSCRIPTION]: "${analysis}"`;
-                msg.body = `(Sent a Voice Note: "${analysis}")`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && msg.type === "sticker") {
-              log("INFO", "Processing Sticker (may be animated)...");
-              const analysis = await analyzeMedia("sticker", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[STICKER ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent a Sticker: ${analysis})` : `(Sent a Sticker: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && msg.type !== "sticker" && mime.includes("image")) {
-              log("INFO", "Processing Image...");
-              const analysis = await analyzeMedia("image", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[IMAGE ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent an Image: ${analysis})` : `(Sent an Image: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
-            }
-            if (settings.visionEnabled && mime.includes("video")) {
-              log("INFO", "Processing Video...");
-              const analysis = await analyzeMedia("video", media.data, mime);
-              if (analysis) {
-                multimodalContext = `[VIDEO ANALYSIS]: "${analysis}"`;
-                msg.body = msg.body ? `${msg.body} 
-(Sent a Video: ${analysis})` : `(Sent a Video: ${analysis})`;
-                await saveMessageContext(msg.id._serialized, analysis);
-              }
+              log("INFO", "Queued Voice Note for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("audio", media.data, mime));
+              multimodalContext = "[VOICE NOTE ATTACHMENT]";
+            } else if (settings.visionEnabled && msg.type === "sticker") {
+              log("INFO", "Queued Sticker for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("sticker", media.data, mime));
+              multimodalContext = "[STICKER ATTACHMENT]";
+            } else if (settings.visionEnabled && msg.type !== "sticker" && mime.includes("image")) {
+              log("INFO", "Queued Image for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("image", media.data, mime));
+              multimodalContext = "[IMAGE ATTACHMENT]";
+            } else if (settings.visionEnabled && mime.includes("video")) {
+              log("INFO", "Queued Video for direct Gemini reply");
+              multimodalAttachments.push(createMultimodalAttachment("video", media.data, mime));
+              multimodalContext = "[VIDEO ATTACHMENT]";
             }
           }
         } catch (mediaError) {
           log("ERROR", `Failed to download/process media: ${mediaError}`);
         }
       }
-      msg._multimodalContext = multimodalContext;
+      const bufferedMsg = msg;
+      bufferedMsg._multimodalContext = multimodalContext;
+      bufferedMsg._multimodalAttachments = multimodalAttachments;
       if (!this.queueService.hasPendingBuffer(msg.from)) {
         ownerInterceptService.clearChat(msg.from);
         log("DEBUG", `[OwnerIntercept] New conversation - cleared stale owner context for ${msg.from}`);
@@ -5094,15 +5290,20 @@ class WhatsAppClient {
         log("ERROR", `Failed to get chat context: ${chatError}`);
         return { status: "failed", error: "Chat context unavailable" };
       }
-      const combinedQuery = messages.map((m) => m.body).join("\n");
-      const combinedMultimodal = messages.map((m) => m._multimodalContext).filter(Boolean).join("\n\n");
+      const combinedQuery = messages.map((m) => m.body.trim()).filter(Boolean).join("\n");
+      const effectiveQuery = combinedQuery || "(Media-only message)";
+      const bufferedMessages = messages;
+      const combinedMultimodal = bufferedMessages.map((m) => m._multimodalContext).filter(Boolean).join("\n\n");
+      const combinedAttachments = bufferedMessages.flatMap((m) => m._multimodalAttachments || []);
+      const judgeInput = combinedMultimodal ? combinedQuery ? `${combinedQuery}
+${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
       const batchTimestamp = typeof lastMsg.timestamp === "number" ? lastMsg.timestamp * 1e3 : Date.now();
       const existingThreadState = await threadLifecycleService.getState(contactNumber);
       await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp);
-      log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${combinedQuery.substring(0, 50)}..."`);
+      log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`);
       if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
         try {
-          await embedMessage(contactNumber, "user", combinedQuery, combinedMultimodal || void 0);
+          await embedMessage(contactNumber, "user", effectiveQuery, combinedMultimodal || void 0);
         } catch (embedError) {
           log("WARN", `Failed to embed user message: ${embedError}`);
         }
@@ -5169,7 +5370,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         styleContext = await styleProfileService.getStyleForChat(contactNumber);
       }
       const judgeResult = await conversationJudgeService.judge({
-        currentIncomingBatch: combinedQuery,
+        currentIncomingBatch: judgeInput,
         currentIncomingAt: batchTimestamp,
         recentThreadHistory: history,
         ownerReplyHistory,
@@ -5187,7 +5388,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          query: combinedQuery,
+          query: effectiveQuery,
           reason: judgeResult.handoverReason || "Dead thread blocked automation",
           messageCount: messages.length,
           judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -5203,7 +5404,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          query: combinedQuery,
+          query: effectiveQuery,
           reason: judgeResult.handoverReason || "Paused thread blocked automation",
           messageCount: messages.length,
           judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -5221,7 +5422,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          query: combinedQuery,
+          query: effectiveQuery,
           reason: judgeResult.handoverReason || "Judge blocked auto-reply",
           messageCount: messages.length,
           judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -5236,6 +5437,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         systemPrompt: settings.systemPrompt,
         history,
         multimodalContext: combinedMultimodal,
+        multimodalAttachments: combinedAttachments,
         styleContext,
         contactId: contactNumber,
         contactName,
@@ -5251,7 +5453,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          query: combinedQuery,
+          query: effectiveQuery,
           reason: "Empty AI Response",
           messageCount: messages.length,
           judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
@@ -5275,7 +5477,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           contactName,
           contactNumber,
           originalMessageId: lastMsg.id._serialized,
-          query: combinedQuery,
+          query: effectiveQuery,
           proposedReply: reply.text,
           sentiment: reply.sentiment,
           isHandover: shouldPauseThread || false,
@@ -5302,7 +5504,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
             contactName,
             contactNumber,
             originalMessageId: lastMsg.id._serialized,
-            query: combinedQuery,
+            query: effectiveQuery,
             proposedReply: reply.text,
             reason: "Owner intercepted during send",
             messageCount: messages.length,
@@ -5317,7 +5519,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
           id: `activity_${Date.now()}`,
           contact: contactName,
           time: timeStr,
-          query: combinedQuery,
+          query: effectiveQuery,
           response: reply.text,
           timestamp: Date.now()
         });

@@ -1,5 +1,5 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
-import { generateText } from 'ai'
+import { generateText, type UserModelMessage } from 'ai'
 import { log } from '../logger'
 import { getSettings } from '../db'
 
@@ -18,6 +18,70 @@ function getGoogle() {
 }
 
 export type MediaType = 'audio' | 'image' | 'video' | 'sticker'
+type UserContentPart = Exclude<UserModelMessage['content'], string>[number]
+
+export interface MultimodalAttachment {
+    mode: MediaType
+    data: string
+    mediaType: string
+    label: string
+}
+
+function getAttachmentLabel(mode: MediaType): string {
+    switch (mode) {
+        case 'audio':
+            return 'Voice note or audio clip'
+        case 'video':
+            return 'Video attachment'
+        case 'sticker':
+            return 'Sticker attachment'
+        case 'image':
+        default:
+            return 'Image attachment'
+    }
+}
+
+export function sanitizeMediaType(mimeType: string): string {
+    return (mimeType.split(';')[0] || mimeType).trim()
+}
+
+export function createMultimodalAttachment(
+    mode: MediaType,
+    base64Data: string,
+    mimeType: string
+): MultimodalAttachment {
+    return {
+        mode,
+        data: base64Data,
+        mediaType: sanitizeMediaType(mimeType),
+        label: getAttachmentLabel(mode)
+    }
+}
+
+function toUserContentPart(attachment: MultimodalAttachment): UserContentPart {
+    return {
+        type: 'file',
+        data: attachment.data,
+        mediaType: attachment.mediaType
+    }
+}
+
+export function buildMultimodalUserContent(
+    prompt: string,
+    attachments: MultimodalAttachment[]
+): Exclude<UserModelMessage['content'], string> {
+    const content: UserContentPart[] = [{ type: 'text', text: prompt }]
+
+    attachments.forEach((attachment, index) => {
+        content.push({
+            type: 'text',
+            text: `Attachment ${index + 1}: ${attachment.label}`
+        })
+        content.push(toUserContentPart(attachment))
+    })
+
+    return content
+}
 
 export async function analyzeMedia(
     mode: MediaType,
@@ -28,8 +92,7 @@ export async function analyzeMedia(
         const settings = await getSettings()
         const { licenseKey, licenseStatus } = settings
 
-        // Clean MIME type (Gemini dislikes params like ; codecs=opus)
-        const cleanMime = (mimeType.split(';')[0] || mimeType).trim()
+        const attachment = createMultimodalAttachment(mode, base64Data, mimeType)
 
         let prompt = ''
         if (mode === 'audio') {
@@ -72,32 +135,9 @@ Then provide:
 Be concise. Focus on INTENT over literal visual description.`
         }
 
-        // Construct content array for Google SDK
-        const content: any[] = [{ type: 'text', text: prompt }]
+        const content = buildMultimodalUserContent(prompt, [attachment])
 
-        if (mode === 'image') {
-            content.push({
-                type: 'image',
-                image: base64Data
-            })
-        } else if (mode === 'sticker') {
-            // Stickers (even animated WebP) can use 'image' type - Gemini supports image/webp
-            // The sticker-specific prompt handles the animation context
-            content.push({
-                type: 'image',
-                image: base64Data,
-                mimeType: cleanMime
-            })
-        } else {
-            // Audio and Video use 'file' type
-            content.push({
-                type: 'file',
-                data: base64Data,
-                mimeType: cleanMime
-            })
-        }
-
-        log('DEBUG', `[Multimodal] Sending payload: ${cleanMime} (${base64Data.length} chars)`)
+        log('DEBUG', `[Multimodal] Sending payload: ${attachment.mediaType} (${base64Data.length} chars)`)
 
         let output = ''
 

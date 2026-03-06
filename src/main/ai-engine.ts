@@ -2,6 +2,7 @@ import { retrieveContext } from './knowledge-base'
 import { getSettings, getCatalog } from './db'
 import { log } from './logger'
 import { generateModelText } from './services/llm-text.service'
+import type { MultimodalAttachment } from './services/multimodal.service'
 import type {
     ConversationJudgeResult,
     GlobalStyle,
@@ -13,6 +14,7 @@ interface AIReplyRequest {
     systemPrompt?: string
     history?: { role: 'user' | 'model'; content: string }[]
     multimodalContext?: string
+    multimodalAttachments?: MultimodalAttachment[]
     styleContext?: GlobalStyle
     contactId?: string
     contactName?: string
@@ -48,42 +50,83 @@ function isTransactionalOrRequest(text: string): boolean {
     return /(price|cost|how much|available|stock|order|buy|purchase|send|share|help|need|want|looking for|tell me|explain|where|when|can you|could you|would you|please)/.test(lowerText)
 }
 
-function shouldPreferShortAcknowledgement(
+/**
+ * Detects if the message contains an opinion, stance, or emotional take.
+ * These should NEVER be short-ack'd — they deserve real engagement.
+ */
+function hasOpinionOrStance(text: string): boolean {
+    const opinionWords = [
+        'mad', 'crazy', 'wild', 'sad', 'bad', 'good', 'love', 'hate',
+        'true', 'false', 'real', 'fake', 'unrealistic', 'terrible',
+        'amazing', 'beautiful', 'ugly', 'wrong', 'right', 'stupid',
+        'smart', 'funny', 'scary', 'annoying', 'ridiculous', 'disgusting',
+        'people', 'always', 'never', 'everyone', 'nobody', 'think',
+        'agree', 'disagree', 'wish', 'hope', 'feel', 'believe'
+    ]
+
+    return opinionWords.some(word => {
+        const regex = new RegExp(`\\b${word}\\b`, 'i')
+        return regex.test(text)
+    })
+}
+
+/**
+ * Detects "conversational mode" — mid-conversation casual banter that
+ * isn't a standalone reaction but also doesn't need a full essay response.
+ * Returns 'short_ack' | 'conversational' | 'full'
+ */
+function getReplyMode(
     userMessage: string,
-    sentiment: 'low' | 'medium' | 'high'
-): boolean {
+    sentiment: 'low' | 'medium' | 'high',
+    ownerReplyHistory: string[]
+): 'short_ack' | 'conversational' | 'full' {
     const lowerText = userMessage.toLowerCase().trim()
 
-    if (!lowerText || sentiment !== 'low' || hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
-        return false
+    if (!lowerText || sentiment !== 'low') {
+        return 'full'
+    }
+
+    if (hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
+        return 'full'
+    }
+
+    // If the message contains an opinion or stance, never short-ack it
+    if (hasOpinionOrStance(lowerText)) {
+        // If owner has been chatting, match their energy (conversational)
+        return ownerReplyHistory.length > 0 ? 'conversational' : 'full'
     }
 
     const wordCount = countWords(lowerText)
-    const casualSignals = [
-        'lol',
-        'loll',
-        'lmao',
-        'lmfao',
-        'haha',
-        'hehe',
-        'oh',
-        'ohh',
-        'omg',
-        'wow',
-        'crazy',
-        'wild',
-        'damn',
-        'bro',
-        'bruh',
-        'fr',
-        'nah',
-        'idk',
-        "i don't know",
-        'saw it online',
-        'took it'
+
+    // Only truly standalone reactions get short-ack'd
+    // These are messages with NO substance — just pure reaction
+    const pureReactions = [
+        'lol', 'loll', 'lmao', 'lmfao', 'haha', 'hehe', 'hihi',
+        'ok', 'okay', 'k', 'kk', 'alright', 'aight',
+        'oh', 'ohh', 'ohhh', 'hmm', 'hmmm', 'ah', 'ahh',
+        'nice', 'cool', 'bet', 'wow', 'omg', 'damn', 'sheesh',
+        'fr', 'ikr', 'smh', 'nah'
     ]
 
-    return wordCount <= 6 || (wordCount <= 14 && casualSignals.some(signal => lowerText.includes(signal)))
+    // Pure standalone reaction: 1-2 words, ALL words are reaction words or emoji
+    if (wordCount <= 2) {
+        const words = lowerText.replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean)
+        const allReactions = words.every(w => pureReactions.includes(w))
+        if (allReactions) return 'short_ack'
+    }
+
+    // If it's short (3-6 words) and casual but owner has been active,
+    // use conversational mode — match energy, don't parrot
+    if (wordCount <= 6 && ownerReplyHistory.length > 0) {
+        return 'conversational'
+    }
+
+    // Short messages without opinion that aren't pure reactions
+    if (wordCount <= 3) {
+        return 'short_ack'
+    }
+
+    return 'full'
 }
 
 function isOverreachingForShortAck(reply: string): boolean {
@@ -165,6 +208,7 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
         systemPrompt = '',
         history = [],
         multimodalContext,
+        multimodalAttachments = [],
         styleContext,
         judgeResult,
         threadState,
@@ -183,7 +227,7 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
             getCatalog()
         ])
         const sentiment = detectSentiment(userMessage)
-        const prefersShortAck = shouldPreferShortAcknowledgement(userMessage, sentiment)
+        const replyMode = getReplyMode(userMessage, sentiment, ownerReplyHistory)
 
         const { botName, currency, edition } = settings
         const profile = settings.businessProfile
@@ -197,12 +241,24 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
             ? `\n--- KNOWLEDGE ---\n${context.join('\n\n')}\n--- END KNOWLEDGE ---\n`
             : ''
 
-        const historyBlock = history.length > 0
-            ? `\n--- RECENT THREAD HISTORY ---\n${history.map(item => `${item.role === 'user' ? 'Contact' : 'Prior reply'}: ${item.content}`).join('\n')}\n--- END THREAD HISTORY ---\n`
+        // ========== GROUND TRUTH HISTORY ==========
+        // Label owner messages as GROUND TRUTH so the model knows
+        // exactly how the owner talks and can clone that energy.
+        const historyLines: string[] = []
+        for (const item of history) {
+            if (item.role === 'user') {
+                historyLines.push(`[Contact]: ${item.content}`)
+            } else {
+                historyLines.push(`[YOUR OWN REPLY]: ${item.content}`)
+            }
+        }
+        const historyBlock = historyLines.length > 0
+            ? `\n--- CONVERSATION THREAD ---\n${historyLines.join('\n')}\n--- END CONVERSATION THREAD ---\n`
             : ''
 
+        // Owner reply history: strongly frame as style reference
         const ownerHistoryBlock = ownerReplyHistory.length > 0
-            ? `\n--- OWNER REPLY HISTORY ---\n${ownerReplyHistory.slice(0, 5).map(message => `- ${message}`).join('\n')}\n--- END OWNER REPLY HISTORY ---\n`
+            ? `\n--- YOUR RECENT MESSAGES (GROUND TRUTH — THIS IS HOW YOU TALK) ---\n${ownerReplyHistory.slice(0, 5).map(message => `> ${message}`).join('\n')}\nIMPORTANT: The messages above are real messages YOU sent in this thread. Study them. Your next reply MUST match their tone, energy, length, vocabulary, and vibe. They are your #1 style reference.\n--- END YOUR RECENT MESSAGES ---\n`
             : ''
 
         const multimodalBlock = multimodalContext
@@ -238,6 +294,7 @@ Description: ${profile.description || 'None'}
 You are the owner of this WhatsApp account.
 Write exactly like the owner would write.
 Do not present yourself as an AI.
+Your MOST IMPORTANT reference for how to write is the conversation thread and your own recent messages. Clone your own energy.
 `
             : `
 You are ${botName}, a helpful AI assistant working for ${profile.name || 'the owner'}.
@@ -255,22 +312,31 @@ Do not mention uncertainty, drafting, or internal rules.
 This output will be sent automatically if it passes runtime checks.
 `
 
-        const situationalGuidanceBlock = prefersShortAck
-            ? `
-CASUAL REACTION MODE:
-- The incoming message is a casual update or reaction, not a request for help.
-- Prefer a short acknowledgement over a follow-up question.
-- Keep it to 2 to 6 words when possible.
-- Do not introduce a new topic.
-- Do not interrogate the contact.
-- Match the energy lightly and naturally.
-Examples:
-- Incoming: "I don't know saw it online and I took it"
-  Better reply: "ohh loll"
-- Incoming: "lmaoo that's crazy"
-  Better reply: "nah fr"
+        // ========== SITUATIONAL GUIDANCE ==========
+        // Three modes instead of two:
+        let situationalGuidanceBlock = ''
+
+        if (replyMode === 'short_ack') {
+            situationalGuidanceBlock = `
+MINIMAL REACTION MODE:
+- This is a standalone reaction with no real content to engage with.
+- Reply with 1-4 words maximum. A reaction, not a conversation.
+- No questions. No new topics. No advice.
+- Examples: "lol", "fr", "😂", "bet"
 `
-            : ''
+        } else if (replyMode === 'conversational') {
+            situationalGuidanceBlock = `
+CONVERSATIONAL MODE:
+- This is casual mid-conversation banter.
+- Reply naturally like a friend would — 1 to 2 sentences max.
+- Match the energy and length of YOUR recent messages in this thread.
+- Add your own take or reaction. Do NOT just agree or echo what they said.
+- Bring personality. Look at your own recent messages in this thread and keep that same energy.
+- Do NOT parrot their words back. Say something DIFFERENT that shows you have your own perspective.
+- No questions unless the conversation naturally calls for one.
+- No assistant-speak. No motivational quotes. No over-explaining.
+`
+        }
 
         const fullSystemPrompt = [
             systemPrompt,
@@ -287,23 +353,29 @@ Examples:
             situationalGuidanceBlock,
             `
 FINAL RULES:
-1. Produce only the reply text.
+1. Produce only the reply text. Nothing else.
 2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
-3. No fake empathy padding. Be human, direct, and grounded.
-4. Mirror slang, cadence, or emoji only when supported by the style profile, judge cues, or thread history.
-5. If session state is continuing or unresolved, write like the thread is already in motion. Do not restart the conversation.
+3. No fake empathy. No motivational padding. Be human, direct, and grounded.
+4. CRITICAL: Look at the messages labeled [YOUR OWN REPLY] in the conversation thread. Those are how you ACTUALLY talk. Match that energy exactly — same length, same slang, same vibe. They are your ground truth.
+5. If session state is continuing or unresolved, write like the thread is already in motion. No greeting. No reset.
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
-7. Stay concise unless the contact clearly needs more detail.
+7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
-9. If the contact did not ask a question or request something, do not force a follow-up question.
-10. For short casual messages, prefer a reaction or acknowledgement instead of digging for more.
+9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
+10. Do NOT end with a question unless the contact explicitly needs help with something.
+11. Never say "same here" or repeat what the contact just said. Bring your own perspective.
 `
         ].join('\n')
 
-        const textResponse = await generateModelText(fullSystemPrompt, userMessage)
+        const conversationMessages = buildConversationMessages(history, userMessage)
+        const textResponse = await generateModelText(fullSystemPrompt, userMessage, {
+            multimodalAttachments,
+            conversationHistory: conversationMessages
+        })
         let cleanedResponse = textResponse.trim()
 
-        if (prefersShortAck && isOverreachingForShortAck(cleanedResponse)) {
+        // Only rewrite for short-ack mode, and only for truly standalone reactions
+        if (replyMode === 'short_ack' && isOverreachingForShortAck(cleanedResponse)) {
             cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse)
         }
 
@@ -316,9 +388,9 @@ FINAL RULES:
         const productIntent = detectProductIntent(userMessage)
 
         if (edition === 'personal' && request.contactId) {
-            log('AI', `Generated ${deliveryMode} reply for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
+            log('AI', `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
         } else {
-            log('AI', `Generated ${deliveryMode} reply (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
+            log('AI', `Generated ${deliveryMode} reply (mode: ${replyMode}) (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
         }
 
         return {
@@ -330,6 +402,28 @@ FINAL RULES:
         log('ERROR', `AI generation failed: ${error}`)
         return null
     }
+}
+
+/**
+ * Build conversation messages array for multi-turn API calls.
+ * This gives the model proper conversational context instead of
+ * flat text in the system prompt.
+ */
+function buildConversationMessages(
+    history: { role: 'user' | 'model'; content: string }[],
+    currentMessage: string
+): { role: 'user' | 'assistant'; content: string }[] {
+    const messages: { role: 'user' | 'assistant'; content: string }[] = []
+
+    for (const item of history.slice(-10)) {
+        messages.push({
+            role: item.role === 'user' ? 'user' : 'assistant',
+            content: item.content
+        })
+    }
+
+    messages.push({ role: 'user', content: currentMessage })
+    return messages
 }
 
 function detectSentiment(text: string): 'low' | 'medium' | 'high' {
