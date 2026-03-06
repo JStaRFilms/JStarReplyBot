@@ -552,6 +552,14 @@ function generateSeedData() {
     }
   };
 }
+function normalizeApprovalItem(draft) {
+  return {
+    ...draft,
+    status: draft.status || "draft",
+    proposedReply: draft.proposedReply || "",
+    sentiment: draft.sentiment || "medium"
+  };
+}
 const defaultData = {
   settings: SettingsSchema.parse({}),
   stats: {
@@ -606,9 +614,11 @@ async function initDatabase() {
     ),
     ...rawData.threadStates || {}
   };
+  const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem);
   db$2.data = {
     ...defaultData,
     ...rawData,
+    drafts: migratedDrafts,
     threadStates: migratedThreadStates,
     settings: SettingsSchema.parse({
       ...rawData.settings || {},
@@ -728,12 +738,12 @@ async function removeDocument(id) {
 async function getDrafts() {
   const db2 = getDb();
   await db2.read();
-  return db2.data.drafts || [];
+  return (db2.data.drafts || []).map(normalizeApprovalItem);
 }
 async function addDraft(draft) {
   const db2 = getDb();
   await db2.read();
-  db2.data.drafts.push(draft);
+  db2.data.drafts.push(normalizeApprovalItem(draft));
   await db2.write();
 }
 async function removeDraft(id) {
@@ -747,7 +757,7 @@ async function updateDraft(id, updates) {
   await db2.read();
   const idx = db2.data.drafts.findIndex((d) => d.id === id);
   if (idx !== -1) {
-    db2.data.drafts[idx] = { ...db2.data.drafts[idx], ...updates };
+    db2.data.drafts[idx] = normalizeApprovalItem({ ...db2.data.drafts[idx], ...updates });
     await db2.write();
   }
 }
@@ -4796,9 +4806,6 @@ class WhatsAppClient {
       } catch (e) {
         log("WARN", `Contact lookup failed: ${e}`);
       }
-      if (!this.shouldReply(msg, settings, contact)) {
-        return;
-      }
       let contactName = "Unknown";
       let contactNumber = this.normalizeContactId(msg.from);
       if (contact) {
@@ -4807,6 +4814,19 @@ class WhatsAppClient {
       } else {
         const rawName = msg._data?.notifyName || msg._data?.pushname;
         contactName = rawName || contactNumber;
+      }
+      const eligibility = this.evaluateReplyEligibility(msg, settings, contact);
+      if (!eligibility.shouldReply) {
+        await this.recordSkippedDecision({
+          chatId: msg.from,
+          contactName,
+          contactNumber,
+          originalMessageId: msg.id._serialized,
+          query: this.describeIncomingQuery(msg),
+          reason: eligibility.reason || "Message skipped by inbound filter",
+          emitFeedEvent: true
+        });
+        return;
       }
       await analyticsService.trackMessage(
         msg.id._serialized,
@@ -5012,14 +5032,53 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         ownerInterceptService.clearChat(contactNumber + "@c.us");
       }
       if (judgeResult.sessionState === "dead") {
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: combinedQuery,
+          reason: judgeResult.handoverReason || "Dead thread blocked automation",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: true,
+          handoverReason: judgeResult.handoverReason
+        });
         return { status: "skipped", error: judgeResult.handoverReason || "Dead thread blocked automation" };
       }
       if (judgeResult.sessionState === "paused") {
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: combinedQuery,
+          reason: judgeResult.handoverReason || "Paused thread blocked automation",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: true,
+          handoverReason: judgeResult.handoverReason
+        });
         return { status: "skipped", error: judgeResult.handoverReason || "Paused thread blocked automation" };
       }
       const shouldPauseThread = judgeResult.shouldPauseThread;
       const shouldCreateDraft = judgeResult.shouldCreateDraft || settings.draftMode;
       if (!judgeResult.shouldAutoReply && !shouldCreateDraft) {
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: combinedQuery,
+          reason: judgeResult.handoverReason || "Judge blocked auto-reply",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status,
+          isHandover: judgeResult.shouldPauseThread,
+          handoverReason: judgeResult.handoverReason
+        });
         return { status: "skipped", error: judgeResult.handoverReason || "Judge blocked auto-reply" };
       }
       const reply = await generateAIReply({
@@ -5037,6 +5096,17 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
       });
       if (!reply) {
         log("WARN", "No reply generated by AI (Empty response)");
+        await this.recordSkippedDecision({
+          chatId: chat.id._serialized,
+          contactName,
+          contactNumber,
+          originalMessageId: lastMsg.id._serialized,
+          query: combinedQuery,
+          reason: "Empty AI Response",
+          messageCount: messages.length,
+          judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+          threadStatusAtCreation: existingThreadState.status
+        });
         return { status: "skipped", error: "Empty AI Response" };
       }
       if (shouldPauseThread) {
@@ -5050,6 +5120,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         const postJudgeState = await threadLifecycleService.getState(contactNumber);
         const draft = {
           id: `draft_${Date.now()}`,
+          status: "draft",
           chatId: chat.id._serialized,
           contactName,
           contactNumber,
@@ -5076,6 +5147,18 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
       try {
         const wasSent = await this.sendReplyWithSafeMode(lastMsg, reply.text, settings, "quote");
         if (!wasSent) {
+          await this.recordSkippedDecision({
+            chatId: chat.id._serialized,
+            contactName,
+            contactNumber,
+            originalMessageId: lastMsg.id._serialized,
+            query: combinedQuery,
+            proposedReply: reply.text,
+            reason: "Owner intercepted during send",
+            messageCount: messages.length,
+            judgeSummary: threadLifecycleService.formatJudgeSummary(judgeResult),
+            threadStatusAtCreation: existingThreadState.status
+          });
           return { status: "skipped", error: "Owner intercepted during send" };
         }
         const now = /* @__PURE__ */ new Date();
@@ -5106,36 +5189,97 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
       return { status: "failed", error: String(error) };
     }
   }
-  shouldReply(msg, settings, contact) {
-    if (msg.fromMe) return false;
+  describeIncomingQuery(msg) {
+    const text = msg.body?.trim();
+    if (text) return text;
+    return `[${msg.type}]`;
+  }
+  async enqueueApprovalItem(item) {
+    await addDraft(item);
+    this.broadcastToRenderer(IPC_CHANNELS.ON_NEW_DRAFT, item);
+  }
+  async recordSkippedDecision({
+    chatId,
+    contactName,
+    contactNumber,
+    originalMessageId,
+    query,
+    reason,
+    messageCount = 1,
+    proposedReply = "",
+    judgeSummary,
+    threadStatusAtCreation,
+    isHandover,
+    handoverReason,
+    emitFeedEvent = false
+  }) {
+    const timestamp = Date.now();
+    const approvalItem = {
+      id: `skipped_${originalMessageId}_${timestamp}`,
+      status: "skipped",
+      chatId,
+      contactName,
+      contactNumber,
+      originalMessageId,
+      query,
+      proposedReply,
+      sentiment: "medium",
+      skipReason: reason,
+      isHandover,
+      handoverReason,
+      judgeSummary,
+      threadStatusAtCreation,
+      createdAt: timestamp
+    };
+    try {
+      await this.enqueueApprovalItem(approvalItem);
+    } catch (dbError) {
+      log("ERROR", `Failed to persist skipped approval item: ${dbError}`);
+    }
+    if (emitFeedEvent) {
+      const event = {
+        contactId: chatId,
+        contactName,
+        messageCount,
+        aggregatedPrompt: query,
+        costSaved: 0,
+        timestamp,
+        status: "skipped",
+        error: reason
+      };
+      this.broadcastToRenderer(IPC_CHANNELS.ON_QUEUE_PROCESSED, event);
+    }
+  }
+  evaluateReplyEligibility(msg, settings, contact) {
+    if (msg.fromMe) return { shouldReply: false, reason: "Outgoing message ignored" };
     if (this.isContactInList(settings.blacklist, msg, contact)) {
       log("DEBUG", `Blocked by blacklist: ${msg.from}`);
-      return false;
+      return { shouldReply: false, reason: "Blocked by blacklist" };
     }
     const whitelistEnabled = settings.whitelist.length > 0;
     const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact);
     if (whitelistEnabled) {
       if (!isWhitelisted) {
         log("DEBUG", `Blocked by whitelist-only mode: ${msg.from}`);
-        return false;
+        return { shouldReply: false, reason: "Blocked by whitelist-only mode" };
       }
       log("DEBUG", `Allowed by whitelist: ${msg.from}`);
-      return true;
+      return { shouldReply: true };
     }
     if (settings.ignoreGroups && msg.from.includes("@g.us")) {
-      return false;
+      return { shouldReply: false, reason: "Group message skipped by settings" };
     }
     if (settings.ignoreStatuses && msg.from.includes("@broadcast")) {
-      return false;
+      return { shouldReply: false, reason: "Broadcast/status message skipped by settings" };
     }
     if (settings.unsavedContactsOnly) {
       const isSaved = contact?.isMyContact || contact?.name && contact?.name !== contact?.number;
       if (isSaved) {
         log("DEBUG", `Skipping message from saved contact: ${contact?.name || msg.from}`);
-        return false;
+        return { shouldReply: false, reason: "Saved contact skipped by unsaved-only mode" };
       }
     }
-    return true;
+    return { shouldReply: true };
   }
   isContactInList(list, msg, contact) {
     if (list.length === 0) return false;
@@ -5307,6 +5451,10 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
     const drafts = await getDrafts();
     const draft = drafts.find((d) => d.id === draftId);
     if (!draft || !this.client) return false;
+    if (draft.status !== "draft") {
+      log("WARN", `Approval item ${draftId} is skipped and cannot be sent`);
+      return false;
+    }
     try {
       const threadState = await threadLifecycleService.getState(draft.contactNumber);
       if (threadState.status === "dead") {
@@ -5383,8 +5531,13 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
   async editDraft(draftId, newText) {
     try {
       const drafts = await getDrafts();
-      if (!drafts.find((d) => d.id === draftId)) {
+      const draft = drafts.find((d) => d.id === draftId);
+      if (!draft) {
         log("WARN", `Draft ${draftId} not found for editing`);
+        return false;
+      }
+      if (draft.status !== "draft") {
+        log("WARN", `Approval item ${draftId} is skipped and cannot be edited`);
         return false;
       }
       await updateDraft(draftId, { proposedReply: newText });
