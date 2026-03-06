@@ -8572,21 +8572,46 @@ function ConnectPage() {
   const [isStarting, setIsStarting] = reactExports.useState(false);
   const [errorMessage, setErrorMessage] = reactExports.useState(null);
   reactExports.useEffect(() => {
+    async function syncExistingSessionState() {
+      try {
+        const [statusRes, qrRes] = await Promise.all([
+          window.electron.getStatus(),
+          window.electron.getQRCode()
+        ]);
+        if (statusRes.success && statusRes.data) {
+          setConnectionStatus(statusRes.data.status);
+        }
+        if (qrRes.success) {
+          setQrCode(qrRes.data || null);
+        }
+      } catch (error) {
+        console.error("Failed to sync WhatsApp connection state:", error);
+      }
+    }
+    syncExistingSessionState();
     const unsubQR = window.electron.onQRCode((qr) => {
       setQrCode(qr);
       setErrorMessage(null);
       setConnectionStatus("qr_ready");
     });
+    const unsubAuthenticated = window.electron.onAuthenticated(() => {
+      setQrCode(null);
+      setErrorMessage(null);
+      setConnectionStatus("connecting");
+    });
     const unsubReady = window.electron.onReady(() => {
+      setQrCode(null);
       setErrorMessage(null);
       setConnectionStatus("connected");
     });
     const unsubDisconnected = window.electron.onDisconnected((reason) => {
+      setQrCode(null);
       setErrorMessage(`Disconnected: ${reason}`);
       setConnectionStatus("error");
     });
     return () => {
       unsubQR();
+      unsubAuthenticated();
       unsubReady();
       unsubDisconnected();
     };
@@ -13200,9 +13225,13 @@ objectType({
   safeModeEnabled: booleanType().default(true),
   minDelay: numberType().min(3).max(30).default(5),
   maxDelay: numberType().min(5).max(60).default(15),
-  systemPrompt: stringType().default(
-    "You are JStar, a helpful support assistant for [Business Name]. Be polite, concise, and professional. Use emojis sparingly."
-  ),
+  // Identity & Persona
+  identity: objectType({
+    mode: enumType(["me", "assistant"]).default("assistant"),
+    customInstructions: stringType().default("")
+  }).default({}),
+  // Legacy (Deprecated in favor of identity.customInstructions)
+  systemPrompt: stringType().default(""),
   licenseKey: stringType().optional(),
   blacklist: arrayType(stringType()).default([]),
   whitelist: arrayType(stringType()).default([]),
@@ -13220,6 +13249,7 @@ objectType({
   // New Features
   voiceEnabled: booleanType().default(false),
   visionEnabled: booleanType().default(false),
+  // Personas (Legacy - to be removed)
   personas: arrayType(objectType({
     id: stringType(),
     name: stringType(),
@@ -13300,6 +13330,7 @@ const IPC_CHANNELS = {
   // QR Auth
   GET_QR: "auth:get-qr",
   ON_QR: "auth:on-qr",
+  ON_AUTHENTICATED: "auth:on-authenticated",
   ON_READY: "auth:on-ready",
   ON_DISCONNECTED: "auth:on-disconnected",
   // Settings
@@ -14180,7 +14211,7 @@ function SettingsPage() {
   const { settings, updateSettings } = useSettingsStore();
   const [licenseKey, setLicenseKey] = reactExports.useState(settings?.licenseKey || "");
   const [isValidating, setIsValidating] = reactExports.useState(false);
-  const [systemPrompt, setSystemPrompt] = reactExports.useState(settings?.systemPrompt || "");
+  const [identity2, setIdentity] = reactExports.useState(settings?.identity || { mode: "assistant", customInstructions: "" });
   const [contacts, setContacts] = reactExports.useState([]);
   const [businessProfile, setBusinessProfile] = reactExports.useState(settings?.businessProfile || {
     name: "",
@@ -14228,7 +14259,7 @@ function SettingsPage() {
   const handleSave = async () => {
     setSaveStatus("idle");
     const newSettings = {
-      systemPrompt,
+      identity: identity2,
       licenseKey,
       businessProfile,
       botName,
@@ -14606,24 +14637,49 @@ function SettingsPage() {
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Active Persona" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex bg-slate-100 dark:bg-white/5 p-1 rounded-lg", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "px-3 py-1 bg-white dark:bg-white/10 shadow-sm rounded text-xs font-semibold text-slate-700 dark:text-white", children: "Default" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "px-3 py-1 text-xs font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300", children: "+ New" })
+          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Identity Mode" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-100 dark:bg-black/20 p-1 rounded-lg flex items-center gap-1", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              "button",
+              {
+                onClick: () => setIdentity((prev) => ({ ...prev, mode: "assistant" })),
+                className: `px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity2.mode === "assistant" ? "bg-white dark:bg-surface-700 shadow text-brand-600" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
+                children: "Assistant (Bot)"
+              }
+            ),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              "button",
+              {
+                onClick: () => setIdentity((prev) => ({ ...prev, mode: "me" })),
+                className: `px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity2.mode === "me" ? "bg-white dark:bg-surface-700 shadow text-brand-600" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
+                children: "Me (Owner)"
+              }
+            )
           ] })
         ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "textarea",
-          {
-            value: systemPrompt,
-            onChange: (e) => setSystemPrompt(e.target.value),
-            placeholder: "You are a helpful assistant...",
-            className: "w-full h-32 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none font-mono text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "text-xs text-slate-500", children: [
-          "Define the AI's personality. ",
-          settings.voiceEnabled ? "This also applies to Voice Note replies." : ""
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: `p-3 rounded-lg border text-xs ${identity2.mode === "assistant" ? "bg-blue-50/50 border-blue-100 text-blue-700 dark:bg-blue-500/10 dark:border-blue-500/20 dark:text-blue-300" : "bg-purple-50/50 border-purple-100 text-purple-700 dark:bg-purple-500/10 dark:border-purple-500/20 dark:text-purple-300"}`, children: identity2.mode === "assistant" ? /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "Assistant Mode:" }),
+          " The bot will introduce itself as ",
+          botName,
+          " and use the Business Profile tone. Best for support."
+        ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "Owner Mode:" }),
+          " The bot will pretend to be YOU. It uses your Style Profile (emojis, sentence length) and skips introductions. Best for personal replies."
+        ] }) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 pt-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-xs font-medium text-slate-500 uppercase tracking-wider", children: "Custom Rules" }),
+            identity2.mode === "me" && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-[10px] bg-brand-100 text-brand-700 px-2 py-0.5 rounded-full", children: "Applied on top of Style Profile" })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "textarea",
+            {
+              value: identity2.customInstructions,
+              onChange: (e) => setIdentity((prev) => ({ ...prev, customInstructions: e.target.value })),
+              placeholder: identity2.mode === "assistant" ? "e.g. Never mention price directly, always ask for a budget first." : "e.g. I never use exclamation marks. I hate emojis.",
+              className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-3 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none"
+            }
+          )
         ] })
       ] })
     ] }) }),
@@ -15173,6 +15229,9 @@ function App() {
     const unsubQR = window.electron.onQRCode(() => {
       setConnectionStatus("qr_ready");
     });
+    const unsubAuthenticated = window.electron.onAuthenticated(() => {
+      setConnectionStatus("connecting");
+    });
     const unsubReady = window.electron.onReady(() => {
       setConnectionStatus("connected");
     });
@@ -15193,6 +15252,7 @@ function App() {
     });
     return () => {
       unsubQR();
+      unsubAuthenticated();
       unsubReady();
       unsubDisconnected();
       unsubDraft();

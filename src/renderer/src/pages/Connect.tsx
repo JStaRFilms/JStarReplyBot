@@ -9,6 +9,27 @@ export default function ConnectPage() {
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
     useEffect(() => {
+        async function syncExistingSessionState() {
+            try {
+                const [statusRes, qrRes] = await Promise.all([
+                    window.electron.getStatus(),
+                    window.electron.getQRCode()
+                ])
+
+                if (statusRes.success && statusRes.data) {
+                    setConnectionStatus(statusRes.data.status as any)
+                }
+
+                if (qrRes.success) {
+                    setQrCode(qrRes.data || null)
+                }
+            } catch (error) {
+                console.error('Failed to sync WhatsApp connection state:', error)
+            }
+        }
+
+        syncExistingSessionState()
+
         // Subscribe to QR code updates
         const unsubQR = window.electron.onQRCode((qr: string) => {
             setQrCode(qr)
@@ -16,18 +37,27 @@ export default function ConnectPage() {
             setConnectionStatus('qr_ready')
         })
 
+        const unsubAuthenticated = window.electron.onAuthenticated(() => {
+            setQrCode(null)
+            setErrorMessage(null)
+            setConnectionStatus('connecting')
+        })
+
         const unsubReady = window.electron.onReady(() => {
+            setQrCode(null)
             setErrorMessage(null)
             setConnectionStatus('connected')
         })
 
         const unsubDisconnected = window.electron.onDisconnected((reason: string) => {
+            setQrCode(null)
             setErrorMessage(`Disconnected: ${reason}`)
             setConnectionStatus('error')
         })
 
         return () => {
             unsubQR()
+            unsubAuthenticated()
             unsubReady()
             unsubDisconnected()
         }

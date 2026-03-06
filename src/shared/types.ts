@@ -259,6 +259,7 @@ export const IPC_CHANNELS = {
     // QR Auth
     GET_QR: 'auth:get-qr',
     ON_QR: 'auth:on-qr',
+    ON_AUTHENTICATED: 'auth:on-authenticated',
     ON_READY: 'auth:on-ready',
     ON_DISCONNECTED: 'auth:on-disconnected',
 

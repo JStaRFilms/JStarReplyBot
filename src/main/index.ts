@@ -16,6 +16,11 @@ let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let whatsappClient: WhatsAppClient | null = null
 let isQuitting = false
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+
+if (!hasSingleInstanceLock) {
+    app.quit()
+}
 
 function createWindow(): void {
     mainWindow = new BrowserWindow({
@@ -60,9 +65,9 @@ function createWindow(): void {
         mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
     }
 
-    // Minimize to tray instead of close
+    // Minimize to tray instead of close in production only.
     mainWindow.on('close', (e) => {
-        if (!isQuitting) {
+        if (!is.dev && !isQuitting) {
             e.preventDefault()
             mainWindow?.hide()
         }
@@ -118,7 +123,9 @@ app.whenReady().then(async () => {
 
     // Create window and tray
     createWindow()
-    createTray()
+    if (!is.dev) {
+        createTray()
+    }
 
     // Auto-start WhatsApp client (will reconnect if session exists)
     try {
@@ -133,6 +140,17 @@ app.whenReady().then(async () => {
     })
 })
 
+app.on('second-instance', () => {
+    if (!mainWindow) return
+
+    if (mainWindow.isMinimized()) {
+        mainWindow.restore()
+    }
+
+    mainWindow.show()
+    mainWindow.focus()
+})
+
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
         app.quit()
@@ -142,6 +160,9 @@ app.on('window-all-closed', () => {
 // Cleanup on app quit
 app.on('before-quit', async () => {
     log('INFO', 'Application quitting, cleaning up...')
+    tray?.destroy()
+    tray = null
+
     if (whatsappClient) {
         try {
             await whatsappClient.stop()

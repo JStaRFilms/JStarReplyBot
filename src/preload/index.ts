@@ -39,6 +39,11 @@ const electronAPI = {
         ipcRenderer.on(IPC_CHANNELS.ON_QR, handler)
         return () => ipcRenderer.removeListener(IPC_CHANNELS.ON_QR, handler)
     },
+    onAuthenticated: (callback: () => void) => {
+        const handler = () => callback()
+        ipcRenderer.on(IPC_CHANNELS.ON_AUTHENTICATED, handler)
+        return () => ipcRenderer.removeListener(IPC_CHANNELS.ON_AUTHENTICATED, handler)
+    },
     onReady: (callback: () => void) => {
         const handler = () => callback()
         ipcRenderer.on(IPC_CHANNELS.ON_READY, handler)

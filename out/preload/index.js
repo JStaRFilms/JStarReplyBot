@@ -115,6 +115,7 @@ const IPC_CHANNELS = {
   // QR Auth
   GET_QR: "auth:get-qr",
   ON_QR: "auth:on-qr",
+  ON_AUTHENTICATED: "auth:on-authenticated",
   ON_READY: "auth:on-ready",
   ON_DISCONNECTED: "auth:on-disconnected",
   // Settings
@@ -180,6 +181,11 @@ const electronAPI = {
     const handler = (_, qr) => callback(qr);
     electron.ipcRenderer.on(IPC_CHANNELS.ON_QR, handler);
     return () => electron.ipcRenderer.removeListener(IPC_CHANNELS.ON_QR, handler);
+  },
+  onAuthenticated: (callback) => {
+    const handler = () => callback();
+    electron.ipcRenderer.on(IPC_CHANNELS.ON_AUTHENTICATED, handler);
+    return () => electron.ipcRenderer.removeListener(IPC_CHANNELS.ON_AUTHENTICATED, handler);
   },
   onReady: (callback) => {
     const handler = () => callback();

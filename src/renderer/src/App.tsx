@@ -86,6 +86,9 @@ export default function App() {
         const unsubQR = window.electron.onQRCode(() => {
             setConnectionStatus('qr_ready')
         })
+        const unsubAuthenticated = window.electron.onAuthenticated(() => {
+            setConnectionStatus('connecting')
+        })
         const unsubReady = window.electron.onReady(() => {
             setConnectionStatus('connected')
         })
@@ -107,6 +110,7 @@ export default function App() {
 
         return () => {
             unsubQR()
+            unsubAuthenticated()
             unsubReady()
             unsubDisconnected()
             unsubDraft()

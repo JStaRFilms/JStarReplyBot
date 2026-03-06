@@ -22,6 +22,13 @@ export class WhatsAppClient {
     private status: ConnectionStatus = 'disconnected'
     private qrCodeDataUrl: string | null = null
     private isRunning = false
+    private startPromise: Promise<void> | null = null
+    private stopPromise: Promise<void> | null = null
+    private needsClientReset = false
+    private connectionProbeId = 0
+    private unreadPollTimer: NodeJS.Timeout | null = null
+    private seenMessageIds = new Set<string>()
+    private seenMessageOrder: string[] = []
     private queueService: SmartQueueService
     private contactManagementService: ContactManagementService
 
@@ -36,7 +43,10 @@ export class WhatsAppClient {
         const authPath = join(userDataPath, '.wwebjs_auth')
 
         this.client = new Client({
-            authStrategy: new LocalAuth({ dataPath: authPath }),
+            authStrategy: new LocalAuth({
+                dataPath: authPath,
+                rmMaxRetries: 10
+            }),
             puppeteer: {
                 headless: true,
                 args: [
@@ -64,10 +74,8 @@ export class WhatsAppClient {
         })
 
         this.client.on('ready', async () => {
-            log('INFO', 'WhatsApp client is ready!')
-            this.status = 'connected'
-            this.qrCodeDataUrl = null
-            this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true)
+            this.connectionProbeId++
+            this.markConnected('ready')
 
             // FIX: Inject polyfill for missing WhatsApp Web internal function (Store.ContactMethods)
             try {
@@ -94,21 +102,34 @@ export class WhatsAppClient {
 
         this.client.on('authenticated', () => {
             log('INFO', 'WhatsApp authenticated successfully')
+            this.status = 'connecting'
+            this.qrCodeDataUrl = null
+            this.broadcastToRenderer(IPC_CHANNELS.ON_AUTHENTICATED, true)
+            void this.startConnectionProbe()
         })
 
         this.client.on('auth_failure', (msg) => {
             log('ERROR', `Authentication failed: ${msg}`)
+            this.isRunning = false
             this.status = 'disconnected'
+            this.needsClientReset = true
+            this.connectionProbeId++
         })
 
         this.client.on('disconnected', (reason) => {
             log('WARN', `WhatsApp disconnected: ${reason}`)
+            this.isRunning = false
             this.status = 'disconnected'
+            this.qrCodeDataUrl = null
+            this.needsClientReset = true
+            this.connectionProbeId++
+            this.stopUnreadPolling()
             this.broadcastToRenderer(IPC_CHANNELS.ON_DISCONNECTED, reason)
         })
 
         this.client.on('message', async (msg) => {
             if (!this.isRunning) return
+            if (!this.registerSeenMessage(msg.id._serialized)) return
             await this.handleIncomingMessage(msg)
         })
 
@@ -119,6 +140,7 @@ export class WhatsAppClient {
 
             // Only process outgoing messages (from owner) here
             if (msg.fromMe) {
+                this.registerSeenMessage(msg.id._serialized)
                 await this.handleOwnerMessage(msg)
             }
         })
@@ -825,31 +847,36 @@ If in doubt, choose [NO_REPLY_NEEDED].
     // ============ Public API ============
 
     async start(): Promise<void> {
-        if (!this.client) {
-            this.initClient()
+        if (this.startPromise) {
+            return this.startPromise
         }
 
-        log('INFO', 'Starting WhatsApp client...')
-        log('INFO', 'Launching Chromium browser (this may take 30-60 seconds on first run)...')
-        this.status = 'connecting'
+        if (this.status !== 'disconnected' && this.status !== 'error') {
+            log('DEBUG', `Start requested while WhatsApp client is already ${this.status}`)
+            return
+        }
+
+        this.startPromise = this.doStart()
 
         try {
-            await this.client?.initialize()
-            this.isRunning = true
-            log('INFO', 'WhatsApp client initialized successfully')
-        } catch (error) {
-            log('ERROR', `Failed to initialize WhatsApp client: ${error}`)
-            this.status = 'disconnected'
-            throw error
+            await this.startPromise
+        } finally {
+            this.startPromise = null
         }
     }
 
     async stop(): Promise<void> {
-        log('INFO', 'Stopping WhatsApp client...')
-        this.isRunning = false
-        await this.client?.destroy()
-        this.client = null
-        this.status = 'disconnected'
+        if (this.stopPromise) {
+            return this.stopPromise
+        }
+
+        this.stopPromise = this.doStop()
+
+        try {
+            await this.stopPromise
+        } finally {
+            this.stopPromise = null
+        }
     }
 
     getStatus(): ConnectionStatus {
@@ -969,5 +996,203 @@ If in doubt, choose [NO_REPLY_NEEDED].
             log('ERROR', `Failed to edit draft: ${error}`)
             return false
         }
+    }
+
+    private async doStart(): Promise<void> {
+        if (this.stopPromise) {
+            await this.stopPromise
+        }
+
+        if (!this.client || this.needsClientReset) {
+            await this.recreateClient()
+        }
+
+        log('INFO', 'Starting WhatsApp client...')
+        log('INFO', 'Launching Chromium browser (this may take 30-60 seconds on first run)...')
+        this.status = 'connecting'
+        this.qrCodeDataUrl = null
+        this.connectionProbeId++
+
+        try {
+            await this.client?.initialize()
+            this.isRunning = true
+            this.needsClientReset = false
+            log('INFO', 'WhatsApp client initialized successfully')
+        } catch (error) {
+            this.isRunning = false
+            this.status = 'disconnected'
+            this.needsClientReset = true
+            log('ERROR', `Failed to initialize WhatsApp client: ${error}`)
+            throw error
+        }
+    }
+
+    private async doStop(): Promise<void> {
+        log('INFO', 'Stopping WhatsApp client...')
+        this.isRunning = false
+        this.status = 'disconnected'
+        this.qrCodeDataUrl = null
+        this.needsClientReset = false
+        this.connectionProbeId++
+        this.stopUnreadPolling()
+
+        if (!this.client) {
+            return
+        }
+
+        this.client.removeAllListeners()
+
+        try {
+            await this.client.destroy()
+        } catch (error) {
+            log('WARN', `Failed to destroy WhatsApp client cleanly: ${error}`)
+        } finally {
+            this.client = null
+        }
+    }
+
+    private async recreateClient(): Promise<void> {
+        if (this.client) {
+            this.client.removeAllListeners()
+
+            try {
+                await this.client.destroy()
+            } catch (error) {
+                log('WARN', `Failed to reset previous WhatsApp client cleanly: ${error}`)
+            }
+        }
+
+        this.client = null
+        this.needsClientReset = false
+        this.initClient()
+    }
+
+    private async startConnectionProbe(): Promise<void> {
+        const probeId = ++this.connectionProbeId
+
+        for (let attempt = 1; attempt <= 12; attempt++) {
+            if (probeId !== this.connectionProbeId || !this.client || this.status === 'disconnected') {
+                return
+            }
+
+            try {
+                const state = await this.client.getState().catch(() => null)
+
+                if (state === 'CONNECTED') {
+                    log('INFO', `WhatsApp connection probe succeeded via state=${state}`)
+                    this.markConnected('probe')
+                    return
+                }
+
+                if (state) {
+                    log('DEBUG', `WhatsApp connection probe attempt ${attempt}: state=${state}`)
+                }
+
+                if (attempt >= 3) {
+                    const contacts = await this.client.getContacts().catch(() => null)
+                    if (contacts) {
+                        log('INFO', `WhatsApp connection probe succeeded via contacts (${contacts.length})`)
+                        this.markConnected('probe')
+                        return
+                    }
+                }
+            } catch (error) {
+                log('DEBUG', `WhatsApp connection probe attempt ${attempt} failed: ${error}`)
+            }
+
+            await this.sleep(2000)
+        }
+
+        if (probeId === this.connectionProbeId && this.status === 'connecting') {
+            log('WARN', 'WhatsApp authenticated but readiness probe did not complete; keeping UI in connecting state')
+        }
+    }
+
+    private markConnected(source: 'ready' | 'probe'): void {
+        if (this.status === 'connected') {
+            return
+        }
+
+        log('INFO', source === 'ready'
+            ? 'WhatsApp client is ready!'
+            : 'WhatsApp client marked connected via fallback probe')
+
+        this.status = 'connected'
+        this.qrCodeDataUrl = null
+        this.startUnreadPolling()
+        this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true)
+    }
+
+    private startUnreadPolling(): void {
+        if (this.unreadPollTimer) {
+            return
+        }
+
+        this.unreadPollTimer = setInterval(() => {
+            void this.pollUnreadMessages()
+        }, 4000)
+    }
+
+    private stopUnreadPolling(): void {
+        if (this.unreadPollTimer) {
+            clearInterval(this.unreadPollTimer)
+            this.unreadPollTimer = null
+        }
+    }
+
+    private async pollUnreadMessages(): Promise<void> {
+        if (!this.client || !this.isRunning || this.status !== 'connected') {
+            return
+        }
+
+        try {
+            const chats = await this.client.getChats()
+            const unreadChats = chats.filter(chat => {
+                if (!chat || !chat.id?._serialized) return false
+                if (chat.id._serialized.includes('@g.us')) return false
+                return (chat.unreadCount || 0) > 0
+            })
+
+            for (const chat of unreadChats) {
+                const unreadCount = Math.max(1, Math.min(chat.unreadCount || 1, 10))
+                const messages = await chat.fetchMessages({ limit: unreadCount + 5 })
+                const unreadMessages = messages
+                    .filter(msg => !msg.fromMe)
+                    .slice(-unreadCount)
+
+                for (const msg of unreadMessages) {
+                    if (!this.registerSeenMessage(msg.id._serialized)) {
+                        continue
+                    }
+
+                    log('DEBUG', `Fallback unread poll captured message ${msg.id._serialized}`)
+                    await this.handleIncomingMessage(msg)
+                }
+            }
+        } catch (error) {
+            log('DEBUG', `Unread polling failed: ${error}`)
+        }
+    }
+
+    private registerSeenMessage(messageId: string): boolean {
+        if (!messageId) {
+            return false
+        }
+
+        if (this.seenMessageIds.has(messageId)) {
+            return false
+        }
+
+        this.seenMessageIds.add(messageId)
+        this.seenMessageOrder.push(messageId)
+
+        if (this.seenMessageOrder.length > 2000) {
+            const oldest = this.seenMessageOrder.shift()
+            if (oldest) {
+                this.seenMessageIds.delete(oldest)
+            }
+        }
+
+        return true
     }
 }

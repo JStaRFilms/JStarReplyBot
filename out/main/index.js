@@ -411,6 +411,7 @@ const IPC_CHANNELS = {
   // QR Auth
   GET_QR: "auth:get-qr",
   ON_QR: "auth:on-qr",
+  ON_AUTHENTICATED: "auth:on-authenticated",
   ON_READY: "auth:on-ready",
   ON_DISCONNECTED: "auth:on-disconnected",
   // Settings
@@ -4255,6 +4256,13 @@ class WhatsAppClient {
   status = "disconnected";
   qrCodeDataUrl = null;
   isRunning = false;
+  startPromise = null;
+  stopPromise = null;
+  needsClientReset = false;
+  connectionProbeId = 0;
+  unreadPollTimer = null;
+  seenMessageIds = /* @__PURE__ */ new Set();
+  seenMessageOrder = [];
   queueService;
   contactManagementService;
   constructor() {
@@ -4266,7 +4274,10 @@ class WhatsAppClient {
     const userDataPath = electron.app.getPath("userData");
     const authPath = path$1.join(userDataPath, ".wwebjs_auth");
     this.client = new whatsappWeb_js.Client({
-      authStrategy: new whatsappWeb_js.LocalAuth({ dataPath: authPath }),
+      authStrategy: new whatsappWeb_js.LocalAuth({
+        dataPath: authPath,
+        rmMaxRetries: 10
+      }),
       puppeteer: {
         headless: true,
         args: [
@@ -4290,10 +4301,8 @@ class WhatsAppClient {
       this.broadcastToRenderer(IPC_CHANNELS.ON_QR, this.qrCodeDataUrl);
     });
     this.client.on("ready", async () => {
-      log("INFO", "WhatsApp client is ready!");
-      this.status = "connected";
-      this.qrCodeDataUrl = null;
-      this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true);
+      this.connectionProbeId++;
+      this.markConnected("ready");
       try {
         const page = this.client.pupPage;
         if (page) {
@@ -4314,23 +4323,37 @@ class WhatsAppClient {
     });
     this.client.on("authenticated", () => {
       log("INFO", "WhatsApp authenticated successfully");
+      this.status = "connecting";
+      this.qrCodeDataUrl = null;
+      this.broadcastToRenderer(IPC_CHANNELS.ON_AUTHENTICATED, true);
+      void this.startConnectionProbe();
     });
     this.client.on("auth_failure", (msg) => {
       log("ERROR", `Authentication failed: ${msg}`);
+      this.isRunning = false;
       this.status = "disconnected";
+      this.needsClientReset = true;
+      this.connectionProbeId++;
     });
     this.client.on("disconnected", (reason) => {
       log("WARN", `WhatsApp disconnected: ${reason}`);
+      this.isRunning = false;
       this.status = "disconnected";
+      this.qrCodeDataUrl = null;
+      this.needsClientReset = true;
+      this.connectionProbeId++;
+      this.stopUnreadPolling();
       this.broadcastToRenderer(IPC_CHANNELS.ON_DISCONNECTED, reason);
     });
     this.client.on("message", async (msg) => {
       if (!this.isRunning) return;
+      if (!this.registerSeenMessage(msg.id._serialized)) return;
       await this.handleIncomingMessage(msg);
     });
     this.client.on("message_create", async (msg) => {
       if (!this.isRunning) return;
       if (msg.fromMe) {
+        this.registerSeenMessage(msg.id._serialized);
         await this.handleOwnerMessage(msg);
       }
     });
@@ -4845,28 +4868,30 @@ If in doubt, choose [NO_REPLY_NEEDED].
   }
   // ============ Public API ============
   async start() {
-    if (!this.client) {
-      this.initClient();
+    if (this.startPromise) {
+      return this.startPromise;
     }
-    log("INFO", "Starting WhatsApp client...");
-    log("INFO", "Launching Chromium browser (this may take 30-60 seconds on first run)...");
-    this.status = "connecting";
+    if (this.status !== "disconnected" && this.status !== "error") {
+      log("DEBUG", `Start requested while WhatsApp client is already ${this.status}`);
+      return;
+    }
+    this.startPromise = this.doStart();
     try {
-      await this.client?.initialize();
-      this.isRunning = true;
-      log("INFO", "WhatsApp client initialized successfully");
-    } catch (error) {
-      log("ERROR", `Failed to initialize WhatsApp client: ${error}`);
-      this.status = "disconnected";
-      throw error;
+      await this.startPromise;
+    } finally {
+      this.startPromise = null;
     }
   }
   async stop() {
-    log("INFO", "Stopping WhatsApp client...");
-    this.isRunning = false;
-    await this.client?.destroy();
-    this.client = null;
-    this.status = "disconnected";
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    this.stopPromise = this.doStop();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
   }
   getStatus() {
     return this.status;
@@ -4966,12 +4991,175 @@ If in doubt, choose [NO_REPLY_NEEDED].
       return false;
     }
   }
+  async doStart() {
+    if (this.stopPromise) {
+      await this.stopPromise;
+    }
+    if (!this.client || this.needsClientReset) {
+      await this.recreateClient();
+    }
+    log("INFO", "Starting WhatsApp client...");
+    log("INFO", "Launching Chromium browser (this may take 30-60 seconds on first run)...");
+    this.status = "connecting";
+    this.qrCodeDataUrl = null;
+    this.connectionProbeId++;
+    try {
+      await this.client?.initialize();
+      this.isRunning = true;
+      this.needsClientReset = false;
+      log("INFO", "WhatsApp client initialized successfully");
+    } catch (error) {
+      this.isRunning = false;
+      this.status = "disconnected";
+      this.needsClientReset = true;
+      log("ERROR", `Failed to initialize WhatsApp client: ${error}`);
+      throw error;
+    }
+  }
+  async doStop() {
+    log("INFO", "Stopping WhatsApp client...");
+    this.isRunning = false;
+    this.status = "disconnected";
+    this.qrCodeDataUrl = null;
+    this.needsClientReset = false;
+    this.connectionProbeId++;
+    this.stopUnreadPolling();
+    if (!this.client) {
+      return;
+    }
+    this.client.removeAllListeners();
+    try {
+      await this.client.destroy();
+    } catch (error) {
+      log("WARN", `Failed to destroy WhatsApp client cleanly: ${error}`);
+    } finally {
+      this.client = null;
+    }
+  }
+  async recreateClient() {
+    if (this.client) {
+      this.client.removeAllListeners();
+      try {
+        await this.client.destroy();
+      } catch (error) {
+        log("WARN", `Failed to reset previous WhatsApp client cleanly: ${error}`);
+      }
+    }
+    this.client = null;
+    this.needsClientReset = false;
+    this.initClient();
+  }
+  async startConnectionProbe() {
+    const probeId = ++this.connectionProbeId;
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      if (probeId !== this.connectionProbeId || !this.client || this.status === "disconnected") {
+        return;
+      }
+      try {
+        const state = await this.client.getState().catch(() => null);
+        if (state === "CONNECTED") {
+          log("INFO", `WhatsApp connection probe succeeded via state=${state}`);
+          this.markConnected("probe");
+          return;
+        }
+        if (state) {
+          log("DEBUG", `WhatsApp connection probe attempt ${attempt}: state=${state}`);
+        }
+        if (attempt >= 3) {
+          const contacts = await this.client.getContacts().catch(() => null);
+          if (contacts) {
+            log("INFO", `WhatsApp connection probe succeeded via contacts (${contacts.length})`);
+            this.markConnected("probe");
+            return;
+          }
+        }
+      } catch (error) {
+        log("DEBUG", `WhatsApp connection probe attempt ${attempt} failed: ${error}`);
+      }
+      await this.sleep(2e3);
+    }
+    if (probeId === this.connectionProbeId && this.status === "connecting") {
+      log("WARN", "WhatsApp authenticated but readiness probe did not complete; keeping UI in connecting state");
+    }
+  }
+  markConnected(source) {
+    if (this.status === "connected") {
+      return;
+    }
+    log("INFO", source === "ready" ? "WhatsApp client is ready!" : "WhatsApp client marked connected via fallback probe");
+    this.status = "connected";
+    this.qrCodeDataUrl = null;
+    this.startUnreadPolling();
+    this.broadcastToRenderer(IPC_CHANNELS.ON_READY, true);
+  }
+  startUnreadPolling() {
+    if (this.unreadPollTimer) {
+      return;
+    }
+    this.unreadPollTimer = setInterval(() => {
+      void this.pollUnreadMessages();
+    }, 4e3);
+  }
+  stopUnreadPolling() {
+    if (this.unreadPollTimer) {
+      clearInterval(this.unreadPollTimer);
+      this.unreadPollTimer = null;
+    }
+  }
+  async pollUnreadMessages() {
+    if (!this.client || !this.isRunning || this.status !== "connected") {
+      return;
+    }
+    try {
+      const chats = await this.client.getChats();
+      const unreadChats = chats.filter((chat) => {
+        if (!chat || !chat.id?._serialized) return false;
+        if (chat.id._serialized.includes("@g.us")) return false;
+        return (chat.unreadCount || 0) > 0;
+      });
+      for (const chat of unreadChats) {
+        const unreadCount = Math.max(1, Math.min(chat.unreadCount || 1, 10));
+        const messages = await chat.fetchMessages({ limit: unreadCount + 5 });
+        const unreadMessages = messages.filter((msg) => !msg.fromMe).slice(-unreadCount);
+        for (const msg of unreadMessages) {
+          if (!this.registerSeenMessage(msg.id._serialized)) {
+            continue;
+          }
+          log("DEBUG", `Fallback unread poll captured message ${msg.id._serialized}`);
+          await this.handleIncomingMessage(msg);
+        }
+      }
+    } catch (error) {
+      log("DEBUG", `Unread polling failed: ${error}`);
+    }
+  }
+  registerSeenMessage(messageId) {
+    if (!messageId) {
+      return false;
+    }
+    if (this.seenMessageIds.has(messageId)) {
+      return false;
+    }
+    this.seenMessageIds.add(messageId);
+    this.seenMessageOrder.push(messageId);
+    if (this.seenMessageOrder.length > 2e3) {
+      const oldest = this.seenMessageOrder.shift();
+      if (oldest) {
+        this.seenMessageIds.delete(oldest);
+      }
+    }
+    return true;
+  }
 }
 dotenv.config({ path: path$1.resolve(process.cwd(), ".env.local") });
 exports.mainWindow = null;
 let tray = null;
 exports.whatsappClient = null;
 let isQuitting = false;
+const hasSingleInstanceLock = electron.app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  electron.app.quit();
+}
 function createWindow() {
   exports.mainWindow = new electron.BrowserWindow({
     width: 1200,
@@ -5009,7 +5197,7 @@ function createWindow() {
     exports.mainWindow.loadFile(path$1.join(__dirname, "../renderer/index.html"));
   }
   exports.mainWindow.on("close", (e) => {
-    if (!isQuitting) {
+    if (!is.dev && !isQuitting) {
       e.preventDefault();
       exports.mainWindow?.hide();
     }
@@ -5049,7 +5237,9 @@ electron.app.whenReady().then(async () => {
   registerIpcHandlers(exports.whatsappClient);
   log("INFO", "IPC handlers registered (v2 with Catalog)");
   createWindow();
-  createTray();
+  if (!is.dev) {
+    createTray();
+  }
   try {
     log("INFO", "Auto-starting WhatsApp client...");
     await exports.whatsappClient.start();
@@ -5060,6 +5250,14 @@ electron.app.whenReady().then(async () => {
     if (electron.BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
+electron.app.on("second-instance", () => {
+  if (!exports.mainWindow) return;
+  if (exports.mainWindow.isMinimized()) {
+    exports.mainWindow.restore();
+  }
+  exports.mainWindow.show();
+  exports.mainWindow.focus();
+});
 electron.app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     electron.app.quit();
@@ -5067,6 +5265,8 @@ electron.app.on("window-all-closed", () => {
 });
 electron.app.on("before-quit", async () => {
   log("INFO", "Application quitting, cleaning up...");
+  tray?.destroy();
+  tray = null;
   if (exports.whatsappClient) {
     try {
       await exports.whatsappClient.stop();
