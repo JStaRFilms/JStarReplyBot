@@ -10,6 +10,7 @@ import type {
 } from '../../shared/types'
 
 const FRESH_DAY_GAP_MS = 12 * 60 * 60 * 1000
+const OWNER_REPLY_BLOCK_MS = 5 * 60 * 1000
 
 const judgeSchema = z.object({
     primaryMood: z.string(),
@@ -32,11 +33,18 @@ type HistoryItem = {
 
 export interface ConversationJudgeInput {
     currentIncomingBatch: string
+    currentIncomingAt: number
     recentThreadHistory: HistoryItem[]
     ownerReplyHistory: string[]
     rollingState: ThreadLifecycleState
     styleProfile?: GlobalStyle
     settings: Settings
+}
+
+type OwnerReplyWindowState = {
+    hasRecentOwnerReply: boolean
+    contactRepliedAfterOwner: boolean
+    shouldBlockAutoReply: boolean
 }
 
 function normalizeTextList(values: string[] | undefined, limit = 6): string[] {
@@ -50,6 +58,62 @@ function isDifferentDay(previousTimestamp: number, currentTimestamp: number): bo
     return previous.getFullYear() !== current.getFullYear()
         || previous.getMonth() !== current.getMonth()
         || previous.getDate() !== current.getDate()
+}
+
+function getOwnerReplyWindowState(
+    input: ConversationJudgeInput,
+    now: number
+): OwnerReplyWindowState {
+    const lastOwnerOutgoingAt = input.rollingState.lastOwnerOutgoingAt
+    const hasRecentOwnerReply = input.ownerReplyHistory.length > 0 && !!lastOwnerOutgoingAt
+
+    if (!hasRecentOwnerReply || !lastOwnerOutgoingAt) {
+        return {
+            hasRecentOwnerReply: false,
+            contactRepliedAfterOwner: false,
+            shouldBlockAutoReply: false
+        }
+    }
+
+    const contactRepliedAfterOwner = input.currentIncomingAt > lastOwnerOutgoingAt
+    const withinQuietWindow = (now - lastOwnerOutgoingAt) < OWNER_REPLY_BLOCK_MS
+
+    return {
+        hasRecentOwnerReply,
+        contactRepliedAfterOwner,
+        shouldBlockAutoReply: withinQuietWindow && !contactRepliedAfterOwner
+    }
+}
+
+function applyOwnerReplyGuard(
+    result: ConversationJudgeResult,
+    ownerReplyWindow: OwnerReplyWindowState
+): ConversationJudgeResult {
+    if (result.shouldPauseThread || result.shouldCreateDraft) {
+        return result
+    }
+
+    if (ownerReplyWindow.shouldBlockAutoReply) {
+        return {
+            ...result,
+            shouldAutoReply: false,
+            continuityReason: 'You already answered a moment ago, so automation stayed out of the way.',
+            toneGuidance: 'Stay silent unless the contact sends something new after the owner reply.',
+            handoverReason: 'You already replied a moment ago, so I stayed quiet.'
+        }
+    }
+
+    if (ownerReplyWindow.contactRepliedAfterOwner && !result.shouldAutoReply) {
+        return {
+            ...result,
+            shouldAutoReply: true,
+            handoverReason: undefined,
+            continuityReason: 'The contact replied after your last message, so this should continue naturally.',
+            toneGuidance: 'Reply like the thread is already in motion. No reset-style opener.'
+        }
+    }
+
+    return result
 }
 
 function getSensitivityProfile(sensitivity: Settings['moodDetection']['sensitivity']): {
@@ -73,6 +137,7 @@ function buildFallbackResult(
     const state = input.rollingState
     const text = input.currentIncomingBatch.toLowerCase()
     const sensitivity = getSensitivityProfile(input.settings.moodDetection.sensitivity)
+    const ownerReplyWindow = getOwnerReplyWindowState(input, now)
     const strongUnresolvedSignals = [
         'still',
         'again',
@@ -97,10 +162,6 @@ function buildFallbackResult(
     const subtleSignalCount = subtleSignals.filter(signal => text.includes(signal)).length
     const humanRequested = input.settings.humanHandoverEnabled
         && ['human', 'real person', 'agent', 'support', 'customer service'].some(signal => text.includes(signal))
-    const ownerRecentlyReplied = input.ownerReplyHistory.length > 0
-        && !!state.lastOwnerOutgoingAt
-        && (now - state.lastOwnerOutgoingAt) < (15 * 60 * 1000)
-
     let primaryMood = 'neutral'
     let moodConfidence = 0
 
@@ -152,13 +213,15 @@ function buildFallbackResult(
 
     const shouldPauseThread = unresolved
     const shouldCreateDraft = unresolved
-    const shouldAutoReply = !unresolved && !ownerRecentlyReplied
+    const shouldAutoReply = !unresolved && !ownerReplyWindow.shouldBlockAutoReply
 
-    if (ownerRecentlyReplied && !unresolved) {
-        continuityReason = 'The owner already replied in this thread recently, so automation should stay quiet unless needed.'
+    if (ownerReplyWindow.shouldBlockAutoReply && !unresolved) {
+        continuityReason = 'You already answered a moment ago, so automation stayed out of the way.'
+    } else if (ownerReplyWindow.contactRepliedAfterOwner && !unresolved) {
+        continuityReason = 'The contact replied after your last message, so this should continue naturally.'
     }
 
-    return {
+    return applyOwnerReplyGuard({
         primaryMood,
         moodConfidence,
         sessionState,
@@ -185,7 +248,7 @@ function buildFallbackResult(
         shouldCreateDraft,
         shouldPauseThread,
         handoverReason: humanRequested ? 'Contact requested a human response' : (unresolved ? 'Judge flagged uncertainty' : undefined)
-    }
+    }, ownerReplyWindow)
 }
 
 function extractJsonObject(text: string): string | null {
@@ -237,6 +300,7 @@ class ConversationJudgeService {
 
         const now = Date.now()
         const fallback = buildFallbackResult(input, now)
+        const ownerReplyWindow = getOwnerReplyWindowState(input, now)
 
         if (!input.settings.moodDetection.enabled) {
             return fallback
@@ -251,7 +315,8 @@ class ConversationJudgeService {
             'Rules:',
             '- Favor continuity. Only mark fresh_day when it genuinely feels like a new session.',
             '- Use unresolved when uncertainty, emotional risk, or unresolved context makes auto-reply unsafe.',
-            '- If recent owner replies already cover the thread, prefer silence over redundancy.',
+            '- A recent owner reply only blocks auto-reply during a short quiet window when the current incoming batch predates that owner reply.',
+            '- If the contact has sent a new message after the owner reply, treat it as a continuing thread and do not block just because owner history exists.',
             '- No canned assistant phrasing in tone guidance.',
             '- Style cues must be grounded in the provided style profile or message history.',
             '- Avoid cliches and fake empathy.',
@@ -260,6 +325,7 @@ class ConversationJudgeService {
 
         const userPrompt = [
             `Current incoming batch:\n${input.currentIncomingBatch}`,
+            `Current incoming batch timestamp:\n${input.currentIncomingAt}`,
             `Recent thread history:\n${input.recentThreadHistory.map(item => `${item.role}: ${item.content}`).join('\n') || 'None'}`,
             `Owner reply history:\n${input.ownerReplyHistory.join('\n') || 'None'}`,
             `Rolling state:\n${JSON.stringify(input.rollingState, null, 2)}`,
@@ -281,11 +347,11 @@ class ConversationJudgeService {
 
             const parsed = judgeSchema.parse(JSON.parse(jsonText))
 
-            return {
+            return applyOwnerReplyGuard({
                 ...parsed,
                 styleCuesToMirror: normalizeTextList(parsed.styleCuesToMirror),
                 clichesToAvoid: normalizeTextList(parsed.clichesToAvoid)
-            }
+            }, ownerReplyWindow)
         } catch (error) {
             log('WARN', `[Judge] Falling back to heuristic judge: ${error}`)
             return fallback

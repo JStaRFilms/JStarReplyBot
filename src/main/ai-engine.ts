@@ -28,6 +28,109 @@ interface AIReplyResult {
     productIntent?: string
 }
 
+function countWords(text: string): number {
+    return text.trim().split(/\s+/).filter(Boolean).length
+}
+
+function hasExplicitQuestion(text: string): boolean {
+    const trimmed = text.trim().toLowerCase()
+
+    if (!trimmed) {
+        return false
+    }
+
+    return trimmed.includes('?') || /^(what|why|how|when|where|who|which|did|do|does|can|could|would|will|are|is|am|was|were|should)\b/.test(trimmed)
+}
+
+function isTransactionalOrRequest(text: string): boolean {
+    const lowerText = text.toLowerCase()
+
+    return /(price|cost|how much|available|stock|order|buy|purchase|send|share|help|need|want|looking for|tell me|explain|where|when|can you|could you|would you|please)/.test(lowerText)
+}
+
+function shouldPreferShortAcknowledgement(
+    userMessage: string,
+    sentiment: 'low' | 'medium' | 'high'
+): boolean {
+    const lowerText = userMessage.toLowerCase().trim()
+
+    if (!lowerText || sentiment !== 'low' || hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
+        return false
+    }
+
+    const wordCount = countWords(lowerText)
+    const casualSignals = [
+        'lol',
+        'loll',
+        'lmao',
+        'lmfao',
+        'haha',
+        'hehe',
+        'oh',
+        'ohh',
+        'omg',
+        'wow',
+        'crazy',
+        'wild',
+        'damn',
+        'bro',
+        'bruh',
+        'fr',
+        'nah',
+        'idk',
+        "i don't know",
+        'saw it online',
+        'took it'
+    ]
+
+    return wordCount <= 6 || (wordCount <= 14 && casualSignals.some(signal => lowerText.includes(signal)))
+}
+
+function isOverreachingForShortAck(reply: string): boolean {
+    const trimmed = reply.trim()
+
+    if (!trimmed) {
+        return true
+    }
+
+    const sentenceCount = trimmed
+        .split(/[.!?]+/)
+        .map(segment => segment.trim())
+        .filter(Boolean).length
+
+    return hasExplicitQuestion(trimmed) || countWords(trimmed) > 8 || sentenceCount > 1
+}
+
+async function rewriteAsShortAcknowledgement(
+    fullSystemPrompt: string,
+    userMessage: string,
+    originalReply: string
+): Promise<string> {
+    const rewriteSystemPrompt = [
+        fullSystemPrompt,
+        `
+SHORT ACKNOWLEDGEMENT REWRITE:
+- The incoming message only needs a brief natural reaction.
+- Return one short text message the owner could send next.
+- Use 2 to 6 words.
+- No questions.
+- No explanations.
+- No advice.
+- No new topic.
+- No quotation marks.
+`
+    ].join('\n')
+
+    const rewriteUserPrompt = [
+        `Incoming message: ${userMessage}`,
+        `Overreaching draft: ${originalReply}`,
+        'Rewrite it as a short acknowledgement.'
+    ].join('\n')
+
+    const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim()
+    return rewritten || originalReply
+}
+
 function buildStyleBlock(styleContext?: GlobalStyle, judgeResult?: ConversationJudgeResult): string {
     const styleLines: string[] = []
 
@@ -79,6 +182,8 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
             getSettings(),
             getCatalog()
         ])
+        const sentiment = detectSentiment(userMessage)
+        const prefersShortAck = shouldPreferShortAcknowledgement(userMessage, sentiment)
 
         const { botName, currency, edition } = settings
         const profile = settings.businessProfile
@@ -150,6 +255,23 @@ Do not mention uncertainty, drafting, or internal rules.
 This output will be sent automatically if it passes runtime checks.
 `
 
+        const situationalGuidanceBlock = prefersShortAck
+            ? `
+CASUAL REACTION MODE:
+- The incoming message is a casual update or reaction, not a request for help.
+- Prefer a short acknowledgement over a follow-up question.
+- Keep it to 2 to 6 words when possible.
+- Do not introduce a new topic.
+- Do not interrogate the contact.
+- Match the energy lightly and naturally.
+Examples:
+- Incoming: "I don't know saw it online and I took it"
+  Better reply: "ohh loll"
+- Incoming: "lmaoo that's crazy"
+  Better reply: "nah fr"
+`
+            : ''
+
         const fullSystemPrompt = [
             systemPrompt,
             baseIdentityPrompt,
@@ -162,6 +284,7 @@ This output will be sent automatically if it passes runtime checks.
             multimodalBlock,
             judgeBlock,
             deliveryBlock,
+            situationalGuidanceBlock,
             `
 FINAL RULES:
 1. Produce only the reply text.
@@ -172,17 +295,24 @@ FINAL RULES:
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
 7. Stay concise unless the contact clearly needs more detail.
 8. Use ${currency} for prices.
+9. If the contact did not ask a question or request something, do not force a follow-up question.
+10. For short casual messages, prefer a reaction or acknowledgement instead of digging for more.
 `
         ].join('\n')
 
         const textResponse = await generateModelText(fullSystemPrompt, userMessage)
-        const cleanedResponse = textResponse.trim()
+        let cleanedResponse = textResponse.trim()
+
+        if (prefersShortAck && isOverreachingForShortAck(cleanedResponse)) {
+            cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse)
+        }
+
+        cleanedResponse = cleanedResponse.trim()
 
         if (!cleanedResponse) {
             return null
         }
 
-        const sentiment = detectSentiment(userMessage)
         const productIntent = detectProductIntent(userMessage)
 
         if (edition === 'personal' && request.contactId) {

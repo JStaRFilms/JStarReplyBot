@@ -3393,6 +3393,82 @@ async function generateModelText(systemPrompt, userPrompt) {
   });
   return result.text;
 }
+function countWords(text) {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+function hasExplicitQuestion(text) {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) {
+    return false;
+  }
+  return trimmed.includes("?") || /^(what|why|how|when|where|who|which|did|do|does|can|could|would|will|are|is|am|was|were|should)\b/.test(trimmed);
+}
+function isTransactionalOrRequest(text) {
+  const lowerText = text.toLowerCase();
+  return /(price|cost|how much|available|stock|order|buy|purchase|send|share|help|need|want|looking for|tell me|explain|where|when|can you|could you|would you|please)/.test(lowerText);
+}
+function shouldPreferShortAcknowledgement(userMessage, sentiment) {
+  const lowerText = userMessage.toLowerCase().trim();
+  if (!lowerText || sentiment !== "low" || hasExplicitQuestion(lowerText) || isTransactionalOrRequest(lowerText)) {
+    return false;
+  }
+  const wordCount = countWords(lowerText);
+  const casualSignals = [
+    "lol",
+    "loll",
+    "lmao",
+    "lmfao",
+    "haha",
+    "hehe",
+    "oh",
+    "ohh",
+    "omg",
+    "wow",
+    "crazy",
+    "wild",
+    "damn",
+    "bro",
+    "bruh",
+    "fr",
+    "nah",
+    "idk",
+    "i don't know",
+    "saw it online",
+    "took it"
+  ];
+  return wordCount <= 6 || wordCount <= 14 && casualSignals.some((signal) => lowerText.includes(signal));
+}
+function isOverreachingForShortAck(reply) {
+  const trimmed = reply.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const sentenceCount = trimmed.split(/[.!?]+/).map((segment) => segment.trim()).filter(Boolean).length;
+  return hasExplicitQuestion(trimmed) || countWords(trimmed) > 8 || sentenceCount > 1;
+}
+async function rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, originalReply) {
+  const rewriteSystemPrompt = [
+    fullSystemPrompt,
+    `
+SHORT ACKNOWLEDGEMENT REWRITE:
+- The incoming message only needs a brief natural reaction.
+- Return one short text message the owner could send next.
+- Use 2 to 6 words.
+- No questions.
+- No explanations.
+- No advice.
+- No new topic.
+- No quotation marks.
+`
+  ].join("\n");
+  const rewriteUserPrompt = [
+    `Incoming message: ${userMessage}`,
+    `Overreaching draft: ${originalReply}`,
+    "Rewrite it as a short acknowledgement."
+  ].join("\n");
+  const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim();
+  return rewritten || originalReply;
+}
 function buildStyleBlock(styleContext, judgeResult) {
   const styleLines = [];
   if (styleContext) {
@@ -3440,6 +3516,8 @@ async function generateAIReply(request) {
       getSettings(),
       getCatalog()
     ]);
+    const sentiment = detectSentiment(userMessage);
+    const prefersShortAck = shouldPreferShortAcknowledgement(userMessage, sentiment);
     const { botName, currency, edition } = settings;
     const profile = settings.businessProfile;
     const styleBlock = buildStyleBlock(styleContext, judgeResult);
@@ -3505,6 +3583,20 @@ Do not mention uncertainty, drafting, or internal rules.
 ` : `
 This output will be sent automatically if it passes runtime checks.
 `;
+    const situationalGuidanceBlock = prefersShortAck ? `
+CASUAL REACTION MODE:
+- The incoming message is a casual update or reaction, not a request for help.
+- Prefer a short acknowledgement over a follow-up question.
+- Keep it to 2 to 6 words when possible.
+- Do not introduce a new topic.
+- Do not interrogate the contact.
+- Match the energy lightly and naturally.
+Examples:
+- Incoming: "I don't know saw it online and I took it"
+  Better reply: "ohh loll"
+- Incoming: "lmaoo that's crazy"
+  Better reply: "nah fr"
+` : "";
     const fullSystemPrompt = [
       systemPrompt,
       baseIdentityPrompt,
@@ -3521,6 +3613,7 @@ ${customInstructions}
       multimodalBlock,
       judgeBlock,
       deliveryBlock,
+      situationalGuidanceBlock,
       `
 FINAL RULES:
 1. Produce only the reply text.
@@ -3531,14 +3624,19 @@ FINAL RULES:
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
 7. Stay concise unless the contact clearly needs more detail.
 8. Use ${currency} for prices.
+9. If the contact did not ask a question or request something, do not force a follow-up question.
+10. For short casual messages, prefer a reaction or acknowledgement instead of digging for more.
 `
     ].join("\n");
     const textResponse = await generateModelText(fullSystemPrompt, userMessage);
-    const cleanedResponse = textResponse.trim();
+    let cleanedResponse = textResponse.trim();
+    if (prefersShortAck && isOverreachingForShortAck(cleanedResponse)) {
+      cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse);
+    }
+    cleanedResponse = cleanedResponse.trim();
     if (!cleanedResponse) {
       return null;
     }
-    const sentiment = detectSentiment(userMessage);
     const productIntent = detectProductIntent(userMessage);
     if (edition === "personal" && request.contactId) {
       log("AI", `Generated ${deliveryMode} reply for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
@@ -4075,6 +4173,7 @@ const conversationMemory_service = /* @__PURE__ */ Object.freeze(/* @__PURE__ */
   recallMemory
 }, Symbol.toStringTag, { value: "Module" }));
 const FRESH_DAY_GAP_MS = 12 * 60 * 60 * 1e3;
+const OWNER_REPLY_BLOCK_MS = 5 * 60 * 1e3;
 const judgeSchema = zod.z.object({
   primaryMood: zod.z.string(),
   moodConfidence: zod.z.number().min(0).max(1),
@@ -4096,6 +4195,48 @@ function isDifferentDay(previousTimestamp, currentTimestamp) {
   const current = new Date(currentTimestamp);
   return previous.getFullYear() !== current.getFullYear() || previous.getMonth() !== current.getMonth() || previous.getDate() !== current.getDate();
 }
+function getOwnerReplyWindowState(input, now) {
+  const lastOwnerOutgoingAt = input.rollingState.lastOwnerOutgoingAt;
+  const hasRecentOwnerReply = input.ownerReplyHistory.length > 0 && !!lastOwnerOutgoingAt;
+  if (!hasRecentOwnerReply || !lastOwnerOutgoingAt) {
+    return {
+      hasRecentOwnerReply: false,
+      contactRepliedAfterOwner: false,
+      shouldBlockAutoReply: false
+    };
+  }
+  const contactRepliedAfterOwner = input.currentIncomingAt > lastOwnerOutgoingAt;
+  const withinQuietWindow = now - lastOwnerOutgoingAt < OWNER_REPLY_BLOCK_MS;
+  return {
+    hasRecentOwnerReply,
+    contactRepliedAfterOwner,
+    shouldBlockAutoReply: withinQuietWindow && !contactRepliedAfterOwner
+  };
+}
+function applyOwnerReplyGuard(result, ownerReplyWindow) {
+  if (result.shouldPauseThread || result.shouldCreateDraft) {
+    return result;
+  }
+  if (ownerReplyWindow.shouldBlockAutoReply) {
+    return {
+      ...result,
+      shouldAutoReply: false,
+      continuityReason: "You already answered a moment ago, so automation stayed out of the way.",
+      toneGuidance: "Stay silent unless the contact sends something new after the owner reply.",
+      handoverReason: "You already replied a moment ago, so I stayed quiet."
+    };
+  }
+  if (ownerReplyWindow.contactRepliedAfterOwner && !result.shouldAutoReply) {
+    return {
+      ...result,
+      shouldAutoReply: true,
+      handoverReason: void 0,
+      continuityReason: "The contact replied after your last message, so this should continue naturally.",
+      toneGuidance: "Reply like the thread is already in motion. No reset-style opener."
+    };
+  }
+  return result;
+}
 function getSensitivityProfile(sensitivity) {
   switch (sensitivity) {
     case "low":
@@ -4110,6 +4251,7 @@ function buildFallbackResult(input, now) {
   const state = input.rollingState;
   const text = input.currentIncomingBatch.toLowerCase();
   const sensitivity = getSensitivityProfile(input.settings.moodDetection.sensitivity);
+  const ownerReplyWindow = getOwnerReplyWindowState(input, now);
   const strongUnresolvedSignals = [
     "still",
     "again",
@@ -4133,7 +4275,6 @@ function buildFallbackResult(input, now) {
   const strongSignalCount = strongUnresolvedSignals.filter((signal) => text.includes(signal)).length;
   const subtleSignalCount = subtleSignals.filter((signal) => text.includes(signal)).length;
   const humanRequested = input.settings.humanHandoverEnabled && ["human", "real person", "agent", "support", "customer service"].some((signal) => text.includes(signal));
-  const ownerRecentlyReplied = input.ownerReplyHistory.length > 0 && !!state.lastOwnerOutgoingAt && now - state.lastOwnerOutgoingAt < 15 * 60 * 1e3;
   let primaryMood = "neutral";
   let moodConfidence = 0;
   if (input.settings.moodDetection.enabled) {
@@ -4168,11 +4309,13 @@ function buildFallbackResult(input, now) {
   }
   const shouldPauseThread = unresolved;
   const shouldCreateDraft = unresolved;
-  const shouldAutoReply = !unresolved && !ownerRecentlyReplied;
-  if (ownerRecentlyReplied && !unresolved) {
-    continuityReason = "The owner already replied in this thread recently, so automation should stay quiet unless needed.";
+  const shouldAutoReply = !unresolved && !ownerReplyWindow.shouldBlockAutoReply;
+  if (ownerReplyWindow.shouldBlockAutoReply && !unresolved) {
+    continuityReason = "You already answered a moment ago, so automation stayed out of the way.";
+  } else if (ownerReplyWindow.contactRepliedAfterOwner && !unresolved) {
+    continuityReason = "The contact replied after your last message, so this should continue naturally.";
   }
-  return {
+  return applyOwnerReplyGuard({
     primaryMood,
     moodConfidence,
     sessionState,
@@ -4193,7 +4336,7 @@ function buildFallbackResult(input, now) {
     shouldCreateDraft,
     shouldPauseThread,
     handoverReason: humanRequested ? "Contact requested a human response" : unresolved ? "Judge flagged uncertainty" : void 0
-  };
+  }, ownerReplyWindow);
 }
 function extractJsonObject(text) {
   const start = text.indexOf("{");
@@ -4238,6 +4381,7 @@ class ConversationJudgeService {
     }
     const now = Date.now();
     const fallback = buildFallbackResult(input, now);
+    const ownerReplyWindow = getOwnerReplyWindowState(input, now);
     if (!input.settings.moodDetection.enabled) {
       return fallback;
     }
@@ -4250,7 +4394,8 @@ class ConversationJudgeService {
       "Rules:",
       "- Favor continuity. Only mark fresh_day when it genuinely feels like a new session.",
       "- Use unresolved when uncertainty, emotional risk, or unresolved context makes auto-reply unsafe.",
-      "- If recent owner replies already cover the thread, prefer silence over redundancy.",
+      "- A recent owner reply only blocks auto-reply during a short quiet window when the current incoming batch predates that owner reply.",
+      "- If the contact has sent a new message after the owner reply, treat it as a continuing thread and do not block just because owner history exists.",
       "- No canned assistant phrasing in tone guidance.",
       "- Style cues must be grounded in the provided style profile or message history.",
       "- Avoid cliches and fake empathy.",
@@ -4259,6 +4404,8 @@ class ConversationJudgeService {
     const userPrompt = [
       `Current incoming batch:
 ${input.currentIncomingBatch}`,
+      `Current incoming batch timestamp:
+${input.currentIncomingAt}`,
       `Recent thread history:
 ${input.recentThreadHistory.map((item) => `${item.role}: ${item.content}`).join("\n") || "None"}`,
       `Owner reply history:
@@ -4280,11 +4427,11 @@ ${JSON.stringify({
         throw new Error("Judge response did not contain JSON");
       }
       const parsed = judgeSchema.parse(JSON.parse(jsonText));
-      return {
+      return applyOwnerReplyGuard({
         ...parsed,
         styleCuesToMirror: normalizeTextList(parsed.styleCuesToMirror),
         clichesToAvoid: normalizeTextList(parsed.clichesToAvoid)
-      };
+      }, ownerReplyWindow);
     } catch (error) {
       log("WARN", `[Judge] Falling back to heuristic judge: ${error}`);
       return fallback;
@@ -4817,15 +4964,17 @@ class WhatsAppClient {
       }
       const eligibility = this.evaluateReplyEligibility(msg, settings, contact);
       if (!eligibility.shouldReply) {
-        await this.recordSkippedDecision({
-          chatId: msg.from,
-          contactName,
-          contactNumber,
-          originalMessageId: msg.id._serialized,
-          query: this.describeIncomingQuery(msg),
-          reason: eligibility.reason || "Message skipped by inbound filter",
-          emitFeedEvent: true
-        });
+        if (eligibility.surfaceInUi) {
+          await this.recordSkippedDecision({
+            chatId: msg.from,
+            contactName,
+            contactNumber,
+            originalMessageId: msg.id._serialized,
+            query: this.describeIncomingQuery(msg),
+            reason: eligibility.reason || "Message skipped by inbound filter",
+            emitFeedEvent: true
+          });
+        }
         return;
       }
       await analyticsService.trackMessage(
@@ -5021,6 +5170,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
       }
       const judgeResult = await conversationJudgeService.judge({
         currentIncomingBatch: combinedQuery,
+        currentIncomingAt: batchTimestamp,
         recentThreadHistory: history,
         ownerReplyHistory,
         rollingState: existingThreadState,
@@ -5251,32 +5401,32 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
     }
   }
   evaluateReplyEligibility(msg, settings, contact) {
-    if (msg.fromMe) return { shouldReply: false, reason: "Outgoing message ignored" };
+    if (msg.fromMe) return { shouldReply: false, reason: "Outgoing message ignored", surfaceInUi: false };
+    if (settings.ignoreGroups && msg.from.includes("@g.us")) {
+      return { shouldReply: false, reason: "Group message skipped by settings", surfaceInUi: false };
+    }
+    if (settings.ignoreStatuses && msg.from.includes("@broadcast")) {
+      return { shouldReply: false, reason: "Broadcast/status message skipped by settings", surfaceInUi: false };
+    }
     if (this.isContactInList(settings.blacklist, msg, contact)) {
       log("DEBUG", `Blocked by blacklist: ${msg.from}`);
-      return { shouldReply: false, reason: "Blocked by blacklist" };
+      return { shouldReply: false, reason: "Blocked by blacklist", surfaceInUi: true };
     }
     const whitelistEnabled = settings.whitelist.length > 0;
     const isWhitelisted = this.isContactInList(settings.whitelist, msg, contact);
     if (whitelistEnabled) {
       if (!isWhitelisted) {
         log("DEBUG", `Blocked by whitelist-only mode: ${msg.from}`);
-        return { shouldReply: false, reason: "Blocked by whitelist-only mode" };
+        return { shouldReply: false, reason: "Blocked by whitelist-only mode", surfaceInUi: true };
       }
       log("DEBUG", `Allowed by whitelist: ${msg.from}`);
       return { shouldReply: true };
-    }
-    if (settings.ignoreGroups && msg.from.includes("@g.us")) {
-      return { shouldReply: false, reason: "Group message skipped by settings" };
-    }
-    if (settings.ignoreStatuses && msg.from.includes("@broadcast")) {
-      return { shouldReply: false, reason: "Broadcast/status message skipped by settings" };
     }
     if (settings.unsavedContactsOnly) {
       const isSaved = contact?.isMyContact || contact?.name && contact?.name !== contact?.number;
       if (isSaved) {
         log("DEBUG", `Skipping message from saved contact: ${contact?.name || msg.from}`);
-        return { shouldReply: false, reason: "Saved contact skipped by unsaved-only mode" };
+        return { shouldReply: false, reason: "Saved contact skipped by unsaved-only mode", surfaceInUi: true };
       }
     }
     return { shouldReply: true };

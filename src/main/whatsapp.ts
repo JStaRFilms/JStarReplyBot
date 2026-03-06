@@ -22,6 +22,7 @@ import { IPC_CHANNELS } from '../shared/types'
 type ReplyEligibility = {
     shouldReply: boolean
     reason?: string
+    surfaceInUi?: boolean
 }
 
 export class WhatsAppClient {
@@ -301,15 +302,17 @@ export class WhatsAppClient {
             // Apply filters (Groups, Statuses, Blacklist, Whitelist, Unsaved Only)
             const eligibility = this.evaluateReplyEligibility(msg, settings, contact)
             if (!eligibility.shouldReply) {
-                await this.recordSkippedDecision({
-                    chatId: msg.from,
-                    contactName,
-                    contactNumber,
-                    originalMessageId: msg.id._serialized,
-                    query: this.describeIncomingQuery(msg),
-                    reason: eligibility.reason || 'Message skipped by inbound filter',
-                    emitFeedEvent: true
-                })
+                if (eligibility.surfaceInUi) {
+                    await this.recordSkippedDecision({
+                        chatId: msg.from,
+                        contactName,
+                        contactNumber,
+                        originalMessageId: msg.id._serialized,
+                        query: this.describeIncomingQuery(msg),
+                        reason: eligibility.reason || 'Message skipped by inbound filter',
+                        emitFeedEvent: true
+                    })
+                }
                 return
             }
 
@@ -568,6 +571,7 @@ export class WhatsAppClient {
 
             const judgeResult = await conversationJudgeService.judge({
                 currentIncomingBatch: combinedQuery,
+                currentIncomingAt: batchTimestamp,
                 recentThreadHistory: history,
                 ownerReplyHistory,
                 rollingState: existingThreadState,
@@ -842,11 +846,19 @@ export class WhatsAppClient {
     }
 
     private evaluateReplyEligibility(msg: Message, settings: Settings, contact?: Contact): ReplyEligibility {
-        if (msg.fromMe) return { shouldReply: false, reason: 'Outgoing message ignored' }
+        if (msg.fromMe) return { shouldReply: false, reason: 'Outgoing message ignored', surfaceInUi: false }
+
+        if (settings.ignoreGroups && msg.from.includes('@g.us')) {
+            return { shouldReply: false, reason: 'Group message skipped by settings', surfaceInUi: false }
+        }
+
+        if (settings.ignoreStatuses && msg.from.includes('@broadcast')) {
+            return { shouldReply: false, reason: 'Broadcast/status message skipped by settings', surfaceInUi: false }
+        }
 
         if (this.isContactInList(settings.blacklist, msg, contact)) {
             log('DEBUG', `Blocked by blacklist: ${msg.from}`)
-            return { shouldReply: false, reason: 'Blocked by blacklist' }
+            return { shouldReply: false, reason: 'Blocked by blacklist', surfaceInUi: true }
         }
 
         const whitelistEnabled = settings.whitelist.length > 0
@@ -855,26 +867,18 @@ export class WhatsAppClient {
         if (whitelistEnabled) {
             if (!isWhitelisted) {
                 log('DEBUG', `Blocked by whitelist-only mode: ${msg.from}`)
-                return { shouldReply: false, reason: 'Blocked by whitelist-only mode' }
+                return { shouldReply: false, reason: 'Blocked by whitelist-only mode', surfaceInUi: true }
             }
 
             log('DEBUG', `Allowed by whitelist: ${msg.from}`)
             return { shouldReply: true }
         }
 
-        if (settings.ignoreGroups && msg.from.includes('@g.us')) {
-            return { shouldReply: false, reason: 'Group message skipped by settings' }
-        }
-
-        if (settings.ignoreStatuses && msg.from.includes('@broadcast')) {
-            return { shouldReply: false, reason: 'Broadcast/status message skipped by settings' }
-        }
-
         if (settings.unsavedContactsOnly) {
             const isSaved = contact?.isMyContact || (contact?.name && contact?.name !== contact?.number)
             if (isSaved) {
                 log('DEBUG', `Skipping message from saved contact: ${contact?.name || msg.from}`)
-                return { shouldReply: false, reason: 'Saved contact skipped by unsaved-only mode' }
+                return { shouldReply: false, reason: 'Saved contact skipped by unsaved-only mode', surfaceInUi: true }
             }
         }
 

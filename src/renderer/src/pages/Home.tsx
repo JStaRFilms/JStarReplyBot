@@ -13,9 +13,21 @@ export default function Home() {
     const { events: processedEvents, addEvent, clearFeed } = useFeedStore()
 
     const [queueItems, setQueueItems] = useState<QueueBufferItem[]>([])
-    const approvalItems = [...drafts].sort((a, b) => b.createdAt - a.createdAt)
+    const isOperationalSkip = (chatId: string | undefined) =>
+        !!chatId && (
+            chatId.includes('@g.us')
+            || chatId.includes('@broadcast')
+            || chatId.includes('@newsletter')
+        )
+
+    const approvalItems = [...drafts]
+        .filter((item) => item.status !== 'skipped' || !isOperationalSkip(item.chatId))
+        .sort((a, b) => b.createdAt - a.createdAt)
     const skippedCount = approvalItems.filter(item => item.status === 'skipped').length
     const draftCount = approvalItems.filter(item => item.status === 'draft').length
+    const visibleProcessedEvents = processedEvents.filter(
+        (event) => event.status !== 'skipped' || !isOperationalSkip(event.contactId)
+    )
 
     // Listen for Queue Events
     useEffect(() => {
@@ -139,7 +151,7 @@ export default function Home() {
                             </button>
                         )}
                     </div>
-                    <LiveFeed events={processedEvents} edition={settings?.edition} />
+                    <LiveFeed events={visibleProcessedEvents} edition={settings?.edition} />
                 </div>
 
                 {/* Right: Widgets (1/3) */}
