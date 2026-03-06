@@ -7355,6 +7355,17 @@ const Info = createLucideIcon("Info", [
  * This source code is licensed under the ISC license.
  * See the LICENSE file in the root directory of this source tree.
  */
+const Key = createLucideIcon("Key", [
+  ["path", { d: "m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4", key: "g0fldk" }],
+  ["path", { d: "m21 2-9.6 9.6", key: "1j0ho8" }],
+  ["circle", { cx: "7.5", cy: "15.5", r: "5.5", key: "yqb3hr" }]
+]);
+/**
+ * @license lucide-react v0.468.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
 const Link = createLucideIcon("Link", [
   ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", key: "1cjeqo" }],
   ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71", key: "19qd67" }]
@@ -7476,6 +7487,18 @@ const Save = createLucideIcon("Save", [
 const Search = createLucideIcon("Search", [
   ["circle", { cx: "11", cy: "11", r: "8", key: "4ej97u" }],
   ["path", { d: "m21 21-4.3-4.3", key: "1qie3q" }]
+]);
+/**
+ * @license lucide-react v0.468.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */
+const Settings2 = createLucideIcon("Settings2", [
+  ["path", { d: "M20 7h-9", key: "3s1dr2" }],
+  ["path", { d: "M14 17H5", key: "gfn3mx" }],
+  ["circle", { cx: "17", cy: "17", r: "3", key: "18b49y" }],
+  ["circle", { cx: "7", cy: "7", r: "3", key: "dfmy0x" }]
 ]);
 /**
  * @license lucide-react v0.468.0 - ISC
@@ -7958,6 +7981,7 @@ const useAppStore = create((set) => ({
 }));
 const defaultSettings = {
   draftMode: true,
+  replyToUnreadBacklog: false,
   ignoreGroups: true,
   ignoreStatuses: true,
   unsavedContactsOnly: false,
@@ -7965,6 +7989,10 @@ const defaultSettings = {
   safeModeEnabled: true,
   minDelay: 5,
   maxDelay: 15,
+  identity: {
+    mode: "assistant",
+    customInstructions: ""
+  },
   systemPrompt: "You are JStar, a helpful support assistant. Be polite and concise.",
   blacklist: [],
   whitelist: [],
@@ -7993,8 +8021,21 @@ const defaultSettings = {
     pauseDurationMs: 15e3,
     doubleTextEnabled: true
   },
-  edition: "personal"
-  // Default edition
+  edition: "personal",
+  personalNotes: [],
+  contactCategories: [],
+  moodDetection: {
+    enabled: true,
+    sensitivity: "medium"
+  },
+  personalAnalytics: {
+    enabled: true,
+    showDailyStats: true,
+    showWeeklyStats: true,
+    showMonthlyStats: true
+  },
+  contacts: [],
+  contactNotes: []
 };
 const useSettingsStore = create((set) => ({
   settings: defaultSettings,
@@ -8006,7 +8047,15 @@ const useSettingsStore = create((set) => ({
   setLoading: (loading) => set({ isLoading: loading })
 }));
 const useStatsStore = create((set) => ({
-  stats: { messagesSent: 0, timeSavedMinutes: 0, leadsCaptured: 0 },
+  stats: {
+    messagesSent: 0,
+    timeSavedMinutes: 0,
+    leadsCaptured: 0,
+    customersHelped: 0,
+    uniqueContactIds: [],
+    lastResetDate: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] ?? "",
+    dailyUniqueContactIds: []
+  },
   setStats: (stats) => set({ stats })
 }));
 const useDraftsStore = create((set) => ({
@@ -8384,6 +8433,13 @@ function Home() {
   const { settings } = useSettingsStore();
   const { events: processedEvents, addEvent, clearFeed } = useFeedStore();
   const [queueItems, setQueueItems] = reactExports.useState([]);
+  const isOperationalSkip = (chatId) => !!chatId && (chatId.includes("@g.us") || chatId.includes("@broadcast") || chatId.includes("@newsletter"));
+  const approvalItems = [...drafts].filter((item) => item.status !== "skipped" || !isOperationalSkip(item.chatId)).sort((a, b) => b.createdAt - a.createdAt);
+  const skippedCount = approvalItems.filter((item) => item.status === "skipped").length;
+  const draftCount = approvalItems.filter((item) => item.status === "draft").length;
+  const visibleProcessedEvents = processedEvents.filter(
+    (event) => event.status !== "skipped" || !isOperationalSkip(event.contactId)
+  );
   reactExports.useEffect(() => {
     const unsubUpdate = window.electron.onQueueUpdate((items) => {
       setQueueItems(items);
@@ -8502,7 +8558,7 @@ function Home() {
             }
           )
         ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(LiveFeed, { events: processedEvents, edition: settings?.edition })
+        /* @__PURE__ */ jsxRuntimeExports.jsx(LiveFeed, { events: visibleProcessedEvents, edition: settings?.edition })
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-8", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx(SmartQueueWidget, { items: queueItems }),
@@ -8512,55 +8568,84 @@ function Home() {
               /* @__PURE__ */ jsxRuntimeExports.jsx(PenLine, { className: "w-4 h-4 text-indigo-500" }),
               " Needs Approval"
             ] }),
-            drafts.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 text-xs font-bold px-2 py-0.5 rounded-full", children: drafts.length })
+            approvalItems.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 text-xs font-bold px-2 py-0.5 rounded-full", children: approvalItems.length })
           ] }),
-          drafts.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "glass p-6 rounded-xl text-center border-dashed border-2 border-slate-200 dark:border-white/5", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-slate-400 text-sm", children: "No drafts pending approval." }) }) : /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-4 max-h-[400px] overflow-y-auto pr-1", children: drafts.map((draft) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-5 rounded-xl border-l-4 border-l-indigo-500 relative", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between mb-2", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1", children: [
-                draft.sentiment === "high" && /* @__PURE__ */ jsxRuntimeExports.jsx(OctagonAlert, { className: "w-3 h-3 text-rose-500" }),
-                draft.isHandover && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bg-rose-500 text-white px-1.5 py-0.5 rounded animate-pulse", children: "HUMAN NEEDED" }),
-                draft.contactName
+          approvalItems.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "glass p-6 rounded-xl text-center border-dashed border-2 border-slate-200 dark:border-white/5", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-slate-400 text-sm", children: "No drafts or skipped messages waiting for review." }) }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4 max-h-[400px] overflow-y-auto pr-1", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+                draftCount,
+                " draft",
+                draftCount === 1 ? "" : "s"
               ] }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => handleDiscardDraft(draft.id),
-                  className: "text-slate-400 hover:text-rose-500 transition-colors",
-                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(X, { className: "w-4 h-4" })
-                }
-              )
-            ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-3", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 dark:text-slate-400 mb-1", children: "User asked:" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "text-sm font-medium text-slate-900 dark:text-white line-clamp-2", children: [
-                '"',
-                draft.query,
-                '"'
+              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "•" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+                skippedCount,
+                " skipped"
               ] })
             ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "textarea",
-                {
-                  className: "w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 text-xs border border-slate-200 dark:border-white/10 focus:ring-2 ring-indigo-500/20 outline-none transition-all resize-none",
-                  rows: 3,
-                  defaultValue: draft.proposedReply,
-                  id: `text-${draft.id}`
-                }
-              ),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => {
-                    const el = document.getElementById(`text-${draft.id}`);
-                    handleApproveDraft(draft.id, el.value);
-                  },
-                  className: "w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded-lg text-xs font-bold transition-all shadow-lg shadow-indigo-500/20 hover:shadow-indigo-500/30 active:scale-95",
-                  children: "Approve & Send"
-                }
-              )
-            ] })
-          ] }, draft.id)) })
+            approvalItems.map((draft) => /* @__PURE__ */ jsxRuntimeExports.jsxs(
+              "div",
+              {
+                className: `glass p-5 rounded-xl border-l-4 relative ${draft.status === "skipped" ? "border-l-slate-400" : "border-l-indigo-500"}`,
+                children: [
+                  /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between mb-2", children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1", children: [
+                      draft.status === "draft" && draft.sentiment === "high" && /* @__PURE__ */ jsxRuntimeExports.jsx(OctagonAlert, { className: "w-3 h-3 text-rose-500" }),
+                      draft.status === "skipped" && /* @__PURE__ */ jsxRuntimeExports.jsx(CircleMinus, { className: "w-3 h-3 text-slate-500" }),
+                      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `px-1.5 py-0.5 rounded ${draft.status === "skipped" ? "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200" : "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"}`, children: draft.status === "skipped" ? "SKIPPED" : "DRAFT" }),
+                      draft.isHandover && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bg-rose-500 text-white px-1.5 py-0.5 rounded animate-pulse", children: "HUMAN NEEDED" }),
+                      draft.contactName
+                    ] }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx(
+                      "button",
+                      {
+                        onClick: () => handleDiscardDraft(draft.id),
+                        className: "text-slate-400 hover:text-rose-500 transition-colors",
+                        children: /* @__PURE__ */ jsxRuntimeExports.jsx(X, { className: "w-4 h-4" })
+                      }
+                    )
+                  ] }),
+                  /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-3", children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 dark:text-slate-400 mb-1", children: draft.status === "skipped" ? "Skipped message:" : "User asked:" }),
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "text-sm font-medium text-slate-900 dark:text-white line-clamp-2", children: [
+                      '"',
+                      draft.query,
+                      '"'
+                    ] })
+                  ] }),
+                  draft.status === "skipped" ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 border border-slate-200 dark:border-white/10", children: [
+                      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1", children: "Why it was skipped" }),
+                      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-700 dark:text-slate-300", children: draft.skipReason || draft.handoverReason || "No reply was sent for this message." })
+                    ] }),
+                    draft.judgeSummary && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 dark:text-slate-400", children: draft.judgeSummary })
+                  ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+                    /* @__PURE__ */ jsxRuntimeExports.jsx(
+                      "textarea",
+                      {
+                        className: "w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 text-xs border border-slate-200 dark:border-white/10 focus:ring-2 ring-indigo-500/20 outline-none transition-all resize-none",
+                        rows: 3,
+                        defaultValue: draft.proposedReply,
+                        id: `text-${draft.id}`
+                      }
+                    ),
+                    /* @__PURE__ */ jsxRuntimeExports.jsx(
+                      "button",
+                      {
+                        onClick: () => {
+                          const el = document.getElementById(`text-${draft.id}`);
+                          handleApproveDraft(draft.id, el.value);
+                        },
+                        className: "w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded-lg text-xs font-bold transition-all shadow-lg shadow-indigo-500/20 hover:shadow-indigo-500/30 active:scale-95",
+                        children: "Approve & Send"
+                      }
+                    )
+                  ] })
+                ]
+              },
+              draft.id
+            ))
+          ] })
         ] })
       ] })
     ] })
@@ -8858,610 +8943,6 @@ function DocumentItem({
           children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
         }
       )
-    ] })
-  ] });
-}
-function StyleOnboarding({ onComplete }) {
-  const [step, setStep] = reactExports.useState(1);
-  const [samples, setSamples] = reactExports.useState(["", "", ""]);
-  const [emojiUsage, setEmojiUsage] = reactExports.useState("moderate");
-  const [sentenceStyle, setSentenceStyle] = reactExports.useState("medium");
-  const [saving, setSaving] = reactExports.useState(false);
-  const handleSampleChange = (index, value) => {
-    const newSamples = [...samples];
-    newSamples[index] = value;
-    setSamples(newSamples);
-  };
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      const validSamples = samples.filter((s) => s.trim().length > 0);
-      const updates = {
-        global: {
-          patterns: {
-            emojiUsage,
-            sentenceStyle,
-            endsWithPeriod: false
-            // Default to casual
-          },
-          sampleMessages: validSamples
-        }
-      };
-      await window.electron.updateStyleProfile(updates);
-      onComplete();
-    } catch (err) {
-      console.error("Failed to save wizard:", err);
-    } finally {
-      setSaving(false);
-    }
-  };
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 p-6 rounded-xl border border-brand-500/20 shadow-lg", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-6", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "text-lg font-bold text-slate-900 dark:text-white", children: "Style Setup Wizard" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-500", children: "Teach the bot your vibe in 30 seconds." })
-    ] }),
-    step === 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "How many emojis do you use?" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "grid grid-cols-4 gap-2 mt-2", children: ["none", "light", "moderate", "heavy"].map((level) => /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: () => setEmojiUsage(level),
-            className: `p-2 rounded-lg text-xs capitalize border ${emojiUsage === level ? "bg-brand-500 text-white border-brand-500" : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10"}`,
-            children: level
-          },
-          level
-        )) })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Sentence Length?" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "grid grid-cols-3 gap-2 mt-2", children: ["short", "medium", "long"].map((style) => /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: () => setSentenceStyle(style),
-            className: `p-2 rounded-lg text-xs capitalize border ${sentenceStyle === style ? "bg-brand-500 text-white border-brand-500" : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10"}`,
-            children: style
-          },
-          style
-        )) })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "button",
-        {
-          onClick: () => setStep(2),
-          className: "w-full py-2 bg-brand-600 text-white rounded-lg font-medium hover:bg-brand-500 transition-colors",
-          children: "Next: Add Samples"
-        }
-      )
-    ] }),
-    step === 2 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Paste 3 messages you've sent recently:" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-2 mt-2", children: samples.map((s, i) => /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "input",
-          {
-            type: "text",
-            value: s,
-            onChange: (e) => handleSampleChange(i, e.target.value),
-            placeholder: `Message ${i + 1} (e.g. "On my way!" or "No worries, talk soon.")`,
-            className: "w-full px-3 py-2 text-sm rounded-lg bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 focus:ring-2 focus:ring-brand-500 outline-none"
-          },
-          i
-        )) })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: () => setStep(1),
-            className: "flex-1 py-2 bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-300 rounded-lg font-medium hover:bg-slate-300 transition-colors",
-            children: "Back"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: handleSave,
-            disabled: saving,
-            className: "flex-1 py-2 bg-brand-600 text-white rounded-lg font-medium hover:bg-brand-500 transition-colors disabled:opacity-50",
-            children: saving ? "Saving..." : "Finish Setup"
-          }
-        )
-      ] })
-    ] })
-  ] });
-}
-function StyleMemoryPanel() {
-  const [profile, setProfile] = reactExports.useState(null);
-  const [loading, setLoading] = reactExports.useState(false);
-  const [showWizard, setShowWizard] = reactExports.useState(false);
-  const fetchProfile = async () => {
-    setLoading(true);
-    try {
-      const res = await window.electron.getStyleProfile();
-      if (res.success && res.data) {
-        setProfile(res.data);
-      }
-    } catch (err) {
-      console.error("Failed to fetch style profile:", err);
-    } finally {
-      setLoading(false);
-    }
-  };
-  reactExports.useEffect(() => {
-    fetchProfile();
-  }, []);
-  const handleDelete = async (type, value) => {
-    if (!confirm(`Are you sure you want to delete "${value}"?`)) return;
-    if (profile) {
-      {
-        setProfile({
-          ...profile,
-          global: {
-            ...profile.global,
-            vocabulary: profile.global.vocabulary.filter((v) => v !== value)
-          }
-        });
-      }
-    }
-    try {
-      await window.electron.deleteStyleItem(type, value);
-    } catch (err) {
-      console.error("Failed to delete item:", err);
-      fetchProfile();
-    }
-  };
-  if (!profile) return null;
-  if (showWizard) {
-    return /* @__PURE__ */ jsxRuntimeExports.jsx(StyleOnboarding, { onComplete: () => {
-      setShowWizard(false);
-      fetchProfile();
-    } });
-  }
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: "Style Memory" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "The bot analyzes your sent messages to learn your style." })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "button",
-          {
-            onClick: () => setShowWizard(true),
-            className: "flex items-center gap-1 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-600 hover:bg-brand-500/20 transition-colors text-xs font-medium",
-            children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(WandSparkles, { className: "w-3 h-3" }),
-              "Tune Style"
-            ]
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: fetchProfile,
-            className: `p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors ${loading ? "animate-spin" : ""}`,
-            title: "Refresh",
-            children: /* @__PURE__ */ jsxRuntimeExports.jsx(RefreshCw, { className: "w-4 h-4 text-slate-500" })
-          }
-        )
-      ] })
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Detected Patterns" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 text-sm", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Emoji Usage" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white capitalize", children: profile.global.patterns.emojiUsage })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Sentence Length" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white capitalize", children: profile.global.patterns.sentenceStyle })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Ends with Period" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white", children: profile.global.patterns.endsWithPeriod ? "Yes" : "No" })
-          ] })
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Frequent Vocabulary" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap gap-2 max-h-40 overflow-y-auto custom-scrollbar", children: [
-          profile.global.vocabulary.length === 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs text-slate-400 italic", children: "No patterns learned yet." }),
-          profile.global.vocabulary.map((word) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-1 px-2 py-1 rounded-full bg-brand-500/10 border border-brand-500/20 text-brand-600 text-xs", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: word }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("button", { onClick: () => handleDelete("vocabulary", word), className: "hover:text-red-500", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-3 h-3" }) })
-          ] }, word))
-        ] })
-      ] })
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Learning Samples (Last 20)" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 max-h-48 overflow-y-auto custom-scrollbar", children: [
-        profile.global.sampleMessages.length === 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-4 text-xs text-slate-400 italic", children: "Send messages from your phone to start training the bot." }),
-        profile.global.sampleMessages.map((msg, i) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "p-2 rounded bg-slate-50/50 dark:bg-surface-800/50 border border-slate-100 dark:border-white/5 text-xs text-slate-700 dark:text-slate-300 italic", children: [
-          '"',
-          msg,
-          '"'
-        ] }, i))
-      ] })
-    ] })
-  ] });
-}
-function PersonalNotesPanel({
-  notes,
-  categories,
-  contacts,
-  onAddNote,
-  onUpdateNote,
-  onDeleteNote
-}) {
-  const [newNote, setNewNote] = reactExports.useState({
-    title: "",
-    content: "",
-    category: "",
-    contactId: ""
-  });
-  const [editingId, setEditingId] = reactExports.useState(null);
-  const [editingNote, setEditingNote] = reactExports.useState({});
-  const [viewMode, setViewMode] = reactExports.useState("all");
-  const handleAddNote = () => {
-    if (!newNote.title.trim() || !newNote.content.trim()) return;
-    onAddNote({
-      title: newNote.title,
-      content: newNote.content,
-      category: newNote.category || void 0,
-      contactId: newNote.contactId || void 0,
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    });
-    setNewNote({ title: "", content: "", category: "", contactId: "" });
-  };
-  const handleEditNote = (note) => {
-    setEditingId(note.id);
-    setEditingNote(note);
-  };
-  const handleSaveEdit = () => {
-    if (!editingId || !editingNote.title || !editingNote.content) return;
-    onUpdateNote(editingId, {
-      ...editingNote,
-      updatedAt: Date.now()
-    });
-    setEditingId(null);
-    setEditingNote({});
-  };
-  const handleCancelEdit = () => {
-    setEditingId(null);
-    setEditingNote({});
-  };
-  const getContactName = (contactId) => {
-    const contact = contacts.find((c) => c.id === contactId);
-    return contact ? contact.name : "Unknown Contact";
-  };
-  const getCategoryName = (categoryId) => {
-    const category = categories.find((c) => c.id === categoryId);
-    return category ? category.name : "General";
-  };
-  const filteredNotes = notes.filter((note) => {
-    if (viewMode === "by-contact" && !note.contactId) return false;
-    if (viewMode === "by-category" && !note.category) return false;
-    return true;
-  });
-  const groupNotesByContact = () => {
-    const grouped = contacts.map((contact) => ({
-      contact,
-      notes: filteredNotes.filter((note) => note.contactId === contact.id)
-    })).filter((group) => group.notes.length > 0);
-    return grouped;
-  };
-  const groupNotesByCategory = () => {
-    const grouped = categories.map((category) => ({
-      category,
-      notes: filteredNotes.filter((note) => note.category === category.id)
-    })).filter((group) => group.notes.length > 0);
-    return grouped;
-  };
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white mb-4", children: "View Mode" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: () => setViewMode("all"),
-            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "all" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
-            children: "All Notes"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "button",
-          {
-            onClick: () => setViewMode("by-contact"),
-            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "by-contact" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
-            children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(Users, { className: "w-4 h-4 inline mr-2" }),
-              "By Contact"
-            ]
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "button",
-          {
-            onClick: () => setViewMode("by-category"),
-            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "by-category" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
-            children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(StickyNote, { className: "w-4 h-4 inline mr-2" }),
-              "By Category"
-            ]
-          }
-        )
-      ] })
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "font-medium text-slate-900 dark:text-white flex items-center gap-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx(Plus, { className: "w-5 h-5" }),
-        "Add New Note"
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Title" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "input",
-            {
-              type: "text",
-              value: newNote.title,
-              onChange: (e) => setNewNote((prev) => ({ ...prev, title: e.target.value })),
-              placeholder: "Meeting notes, Ideas, etc.",
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-            }
-          )
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Category" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs(
-            "select",
-            {
-              value: newNote.category,
-              onChange: (e) => setNewNote((prev) => ({ ...prev, category: e.target.value })),
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
-              children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select category" }),
-                categories.map((category) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: category.id, children: category.name }, category.id))
-              ]
-            }
-          )
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Contact (Optional)" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "select",
-          {
-            value: newNote.contactId,
-            onChange: (e) => setNewNote((prev) => ({ ...prev, contactId: e.target.value })),
-            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
-            children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select contact" }),
-              contacts.map((contact) => /* @__PURE__ */ jsxRuntimeExports.jsxs("option", { value: contact.id, children: [
-                contact.name,
-                " (",
-                contact.number,
-                ")"
-              ] }, contact.id))
-            ]
-          }
-        )
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Content" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "textarea",
-          {
-            value: newNote.content,
-            onChange: (e) => setNewNote((prev) => ({ ...prev, content: e.target.value })),
-            placeholder: "Write your note here...",
-            className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none text-slate-600 dark:text-slate-400"
-          }
-        )
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "button",
-        {
-          onClick: handleAddNote,
-          disabled: !newNote.title.trim() || !newNote.content.trim(),
-          className: "px-4 py-2 bg-brand-600 hover:bg-brand-500 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition-colors",
-          children: "Add Note"
-        }
-      )
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "font-medium text-slate-900 dark:text-white mb-4", children: [
-        viewMode === "all" && "All Notes",
-        viewMode === "by-contact" && "Notes by Contact",
-        viewMode === "by-category" && "Notes by Category"
-      ] }),
-      filteredNotes.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-8 text-slate-500", children: "No notes found. Add your first note above!" }) : viewMode === "all" ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-4", children: filteredNotes.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4 hover:bg-slate-50 dark:hover:bg-surface-800 transition-colors", children: editingId === note.id ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "input",
-            {
-              type: "text",
-              value: editingNote.title || "",
-              onChange: (e) => setEditingNote((prev) => ({ ...prev, title: e.target.value })),
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-            }
-          ),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs(
-            "select",
-            {
-              value: editingNote.category || "",
-              onChange: (e) => setEditingNote((prev) => ({ ...prev, category: e.target.value })),
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
-              children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select category" }),
-                categories.map((category) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: category.id, children: category.name }, category.id))
-              ]
-            }
-          )
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "select",
-          {
-            value: editingNote.contactId || "",
-            onChange: (e) => setEditingNote((prev) => ({ ...prev, contactId: e.target.value })),
-            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
-            children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select contact" }),
-              contacts.map((contact) => /* @__PURE__ */ jsxRuntimeExports.jsxs("option", { value: contact.id, children: [
-                contact.name,
-                " (",
-                contact.number,
-                ")"
-              ] }, contact.id))
-            ]
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "textarea",
-          {
-            value: editingNote.content || "",
-            onChange: (e) => setEditingNote((prev) => ({ ...prev, content: e.target.value })),
-            className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none text-slate-600 dark:text-slate-400"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "button",
-            {
-              onClick: handleSaveEdit,
-              className: "px-4 py-2 bg-brand-600 hover:bg-brand-500 text-white rounded-lg text-sm font-medium transition-colors",
-              children: "Save"
-            }
-          ),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "button",
-            {
-              onClick: handleCancelEdit,
-              className: "px-4 py-2 bg-slate-200 hover:bg-slate-300 dark:bg-surface-800 dark:hover:bg-white/10 text-slate-700 dark:text-slate-300 rounded-lg text-sm font-medium transition-colors",
-              children: "Cancel"
-            }
-          )
-        ] })
-      ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-3", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-3", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "span",
-              {
-                className: "w-3 h-3 rounded-full",
-                style: { backgroundColor: note.category ? categories.find((c) => c.id === note.category)?.color : "#3b82f6" }
-              }
-            ),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
-            note.contactId && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full", children: getContactName(note.contactId) }),
-            note.category && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full", children: getCategoryName(note.category) })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "button",
-              {
-                onClick: () => handleEditNote(note),
-                className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
-                children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
-              }
-            ),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "button",
-              {
-                onClick: () => onDeleteNote(note.id),
-                className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
-                children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
-              }
-            )
-          ] })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between text-xs text-slate-500", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
-            "Created: ",
-            new Date(note.createdAt).toLocaleDateString()
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
-            "Updated: ",
-            new Date(note.updatedAt).toLocaleDateString()
-          ] })
-        ] })
-      ] }) }, note.id)) }) : viewMode === "by-contact" ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-6", children: groupNotesByContact().map(({ contact, notes: notes2 }) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("h4", { className: "font-medium text-slate-900 dark:text-white mb-3 flex items-center gap-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(Users, { className: "w-4 h-4" }),
-          contact.name,
-          " (",
-          contact.number,
-          ")"
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-3", children: notes2.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 rounded-lg p-3", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("h5", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => handleEditNote(note),
-                  className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
-                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
-                }
-              ),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => onDeleteNote(note.id),
-                  className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
-                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
-                }
-              )
-            ] })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
-          note.category && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full mt-2 inline-block", children: getCategoryName(note.category) })
-        ] }, note.id)) })
-      ] }, contact.id)) }) : /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-6", children: groupNotesByCategory().map(({ category, notes: notes2 }) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("h4", { className: "font-medium text-slate-900 dark:text-white mb-3 flex items-center gap-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "span",
-            {
-              className: "w-4 h-4 rounded-full inline-block mr-2",
-              style: { backgroundColor: category.color }
-            }
-          ),
-          category.name
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-3", children: notes2.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 rounded-lg p-3", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("h5", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => handleEditNote(note),
-                  className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
-                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
-                }
-              ),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                "button",
-                {
-                  onClick: () => onDeleteNote(note.id),
-                  className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
-                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
-                }
-              )
-            ] })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
-          note.contactId && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full mt-2 inline-block", children: getContactName(note.contactId) })
-        ] }, note.id)) })
-      ] }, category.id)) })
     ] })
   ] });
 }
@@ -13218,6 +12699,7 @@ ZodOptional.create;
 ZodNullable.create;
 objectType({
   draftMode: booleanType().default(true),
+  replyToUnreadBacklog: booleanType().default(false),
   ignoreGroups: booleanType().default(true),
   ignoreStatuses: booleanType().default(true),
   unsavedContactsOnly: booleanType().default(false),
@@ -13291,8 +12773,7 @@ objectType({
   })).default([]),
   moodDetection: objectType({
     enabled: booleanType().default(true),
-    sensitivity: enumType(["low", "medium", "high"]).default("medium"),
-    autoRespond: booleanType().default(false)
+    sensitivity: enumType(["low", "medium", "high"]).default("medium")
   }).default({}),
   personalAnalytics: objectType({
     enabled: booleanType().default(true),
@@ -13405,8 +12886,6 @@ function ContactManagementPanel() {
   const [sortBy, setSortBy] = reactExports.useState("name");
   const [sortOrder, setSortOrder] = reactExports.useState("asc");
   const [systemStatus, setSystemStatus] = reactExports.useState(null);
-  const [debugMode, setDebugMode] = reactExports.useState(false);
-  const [selectedContactId, setSelectedContactId] = reactExports.useState(null);
   const [debugInfo, setDebugInfo] = reactExports.useState(null);
   reactExports.useEffect(() => {
     loadContacts();
@@ -13507,7 +12986,6 @@ function ContactManagementPanel() {
       const result = await window.electron.ipcRenderer.invoke("contacts:get-debug-info", contactId);
       if (result.success) {
         setDebugInfo(result.data);
-        setSelectedContactId(contactId);
       }
     } catch (error) {
       console.error("Failed to get debug info:", error);
@@ -13957,8 +13435,7 @@ function ContactManagementPanel() {
 function MoodDetectionPanel({
   moodDetection,
   onToggleEnabled,
-  onSetSensitivity,
-  onToggleAutoRespond
+  onSetSensitivity
 }) {
   const [isExpanded, setIsExpanded] = reactExports.useState(false);
   const sensitivityOptions = [
@@ -14019,25 +13496,6 @@ function MoodDetectionPanel({
           option.value
         )) })
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between p-4 bg-slate-50 dark:bg-surface-800 rounded-lg", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "font-medium text-slate-900 dark:text-white", children: "Auto-Respond to Mood" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: "Automatically adjust responses based on detected mood" })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
-          {
-            onClick: () => onToggleAutoRespond(!moodDetection.autoRespond),
-            className: `relative inline-flex items-center w-12 h-6 rounded-full transition-colors ${moodDetection.autoRespond ? "bg-brand-500" : "bg-slate-300 dark:bg-surface-800"}`,
-            children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "span",
-              {
-                className: `inline-block w-4 h-4 transform bg-white rounded-full transition-transform ${moodDetection.autoRespond ? "translate-x-7" : "translate-x-1"}`
-              }
-            )
-          }
-        )
-      ] }),
       isExpanded && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4 p-4 bg-slate-50 dark:bg-surface-800 rounded-lg", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "font-medium text-slate-900 dark:text-white", children: "How It Works" }),
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "text-sm text-slate-600 dark:text-slate-400 space-y-2", children: [
@@ -14053,10 +13511,7 @@ function MoodDetectionPanel({
             /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "High Sensitivity:" }),
             " Detailed analysis that may detect subtle emotional undertones. More prone to false positives."
           ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "Auto-Respond:" }),
-            " When enabled, the AI will automatically adjust its tone and response style based on the detected mood."
-          ] })
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "Sensitivity affects how aggressively the judge treats subtle mood shifts, unresolved follow-ups, and pause recommendations before reply generation." })
         ] }),
         /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-xs text-slate-500", children: "Note: Mood detection uses advanced AI analysis and may require additional processing time for messages." })
       ] })
@@ -14206,9 +13661,621 @@ function ToggleOption({
     )
   ] });
 }
+function PersonalNotesPanel({
+  notes,
+  categories,
+  contacts,
+  onAddNote,
+  onUpdateNote,
+  onDeleteNote
+}) {
+  const [newNote, setNewNote] = reactExports.useState({
+    title: "",
+    content: "",
+    category: "",
+    contactId: ""
+  });
+  const [editingId, setEditingId] = reactExports.useState(null);
+  const [editingNote, setEditingNote] = reactExports.useState({});
+  const [viewMode, setViewMode] = reactExports.useState("all");
+  const handleAddNote = () => {
+    if (!newNote.title.trim() || !newNote.content.trim()) return;
+    onAddNote({
+      title: newNote.title,
+      content: newNote.content,
+      category: newNote.category || void 0,
+      contactId: newNote.contactId || void 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    });
+    setNewNote({ title: "", content: "", category: "", contactId: "" });
+  };
+  const handleEditNote = (note) => {
+    setEditingId(note.id);
+    setEditingNote(note);
+  };
+  const handleSaveEdit = () => {
+    if (!editingId || !editingNote.title || !editingNote.content) return;
+    onUpdateNote(editingId, {
+      ...editingNote,
+      updatedAt: Date.now()
+    });
+    setEditingId(null);
+    setEditingNote({});
+  };
+  const handleCancelEdit = () => {
+    setEditingId(null);
+    setEditingNote({});
+  };
+  const getContactName = (contactId) => {
+    const contact = contacts.find((c) => c.id === contactId);
+    return contact ? contact.name : "Unknown Contact";
+  };
+  const getCategoryName = (categoryId) => {
+    const category = categories.find((c) => c.id === categoryId);
+    return category ? category.name : "General";
+  };
+  const filteredNotes = notes.filter((note) => {
+    if (viewMode === "by-contact" && !note.contactId) return false;
+    if (viewMode === "by-category" && !note.category) return false;
+    return true;
+  });
+  const groupNotesByContact = () => {
+    const grouped = contacts.map((contact) => ({
+      contact,
+      notes: filteredNotes.filter((note) => note.contactId === contact.id)
+    })).filter((group) => group.notes.length > 0);
+    return grouped;
+  };
+  const groupNotesByCategory = () => {
+    const grouped = categories.map((category) => ({
+      category,
+      notes: filteredNotes.filter((note) => note.category === category.id)
+    })).filter((group) => group.notes.length > 0);
+    return grouped;
+  };
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white mb-4", children: "View Mode" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setViewMode("all"),
+            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "all" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
+            children: "All Notes"
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "button",
+          {
+            onClick: () => setViewMode("by-contact"),
+            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "by-contact" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
+            children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(Users, { className: "w-4 h-4 inline mr-2" }),
+              "By Contact"
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "button",
+          {
+            onClick: () => setViewMode("by-category"),
+            className: `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${viewMode === "by-category" ? "bg-brand-600 text-white" : "bg-slate-200 dark:bg-surface-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/10"}`,
+            children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(StickyNote, { className: "w-4 h-4 inline mr-2" }),
+              "By Category"
+            ]
+          }
+        )
+      ] })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-4", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "font-medium text-slate-900 dark:text-white flex items-center gap-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(Plus, { className: "w-5 h-5" }),
+        "Add New Note"
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Title" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "input",
+            {
+              type: "text",
+              value: newNote.title,
+              onChange: (e) => setNewNote((prev) => ({ ...prev, title: e.target.value })),
+              placeholder: "Meeting notes, Ideas, etc.",
+              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+            }
+          )
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Category" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs(
+            "select",
+            {
+              value: newNote.category,
+              onChange: (e) => setNewNote((prev) => ({ ...prev, category: e.target.value })),
+              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
+              children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select category" }),
+                categories.map((category) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: category.id, children: category.name }, category.id))
+              ]
+            }
+          )
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Contact (Optional)" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "select",
+          {
+            value: newNote.contactId,
+            onChange: (e) => setNewNote((prev) => ({ ...prev, contactId: e.target.value })),
+            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
+            children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select contact" }),
+              contacts.map((contact) => /* @__PURE__ */ jsxRuntimeExports.jsxs("option", { value: contact.id, children: [
+                contact.name,
+                " (",
+                contact.number,
+                ")"
+              ] }, contact.id))
+            ]
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Content" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "textarea",
+          {
+            value: newNote.content,
+            onChange: (e) => setNewNote((prev) => ({ ...prev, content: e.target.value })),
+            placeholder: "Write your note here...",
+            className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none text-slate-600 dark:text-slate-400"
+          }
+        )
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          onClick: handleAddNote,
+          disabled: !newNote.title.trim() || !newNote.content.trim(),
+          className: "px-4 py-2 bg-brand-600 hover:bg-brand-500 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition-colors",
+          children: "Add Note"
+        }
+      )
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("h3", { className: "font-medium text-slate-900 dark:text-white mb-4", children: [
+        viewMode === "all" && "All Notes",
+        viewMode === "by-contact" && "Notes by Contact",
+        viewMode === "by-category" && "Notes by Category"
+      ] }),
+      filteredNotes.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-8 text-slate-500", children: "No notes found. Add your first note above!" }) : viewMode === "all" ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-4", children: filteredNotes.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4 hover:bg-slate-50 dark:hover:bg-surface-800 transition-colors", children: editingId === note.id ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "input",
+            {
+              type: "text",
+              value: editingNote.title || "",
+              onChange: (e) => setEditingNote((prev) => ({ ...prev, title: e.target.value })),
+              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+            }
+          ),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs(
+            "select",
+            {
+              value: editingNote.category || "",
+              onChange: (e) => setEditingNote((prev) => ({ ...prev, category: e.target.value })),
+              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
+              children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select category" }),
+                categories.map((category) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: category.id, children: category.name }, category.id))
+              ]
+            }
+          )
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "select",
+          {
+            value: editingNote.contactId || "",
+            onChange: (e) => setEditingNote((prev) => ({ ...prev, contactId: e.target.value })),
+            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all",
+            children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", children: "Select contact" }),
+              contacts.map((contact) => /* @__PURE__ */ jsxRuntimeExports.jsxs("option", { value: contact.id, children: [
+                contact.name,
+                " (",
+                contact.number,
+                ")"
+              ] }, contact.id))
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "textarea",
+          {
+            value: editingNote.content || "",
+            onChange: (e) => setEditingNote((prev) => ({ ...prev, content: e.target.value })),
+            className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none text-slate-600 dark:text-slate-400"
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "button",
+            {
+              onClick: handleSaveEdit,
+              className: "px-4 py-2 bg-brand-600 hover:bg-brand-500 text-white rounded-lg text-sm font-medium transition-colors",
+              children: "Save"
+            }
+          ),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "button",
+            {
+              onClick: handleCancelEdit,
+              className: "px-4 py-2 bg-slate-200 hover:bg-slate-300 dark:bg-surface-800 dark:hover:bg-white/10 text-slate-700 dark:text-slate-300 rounded-lg text-sm font-medium transition-colors",
+              children: "Cancel"
+            }
+          )
+        ] })
+      ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-3", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-3", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              "span",
+              {
+                className: "w-3 h-3 rounded-full",
+                style: { backgroundColor: note.category ? categories.find((c) => c.id === note.category)?.color : "#3b82f6" }
+              }
+            ),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
+            note.contactId && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full", children: getContactName(note.contactId) }),
+            note.category && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full", children: getCategoryName(note.category) })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              "button",
+              {
+                onClick: () => handleEditNote(note),
+                className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
+                children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
+              }
+            ),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              "button",
+              {
+                onClick: () => onDeleteNote(note.id),
+                className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
+                children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
+              }
+            )
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between text-xs text-slate-500", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+            "Created: ",
+            new Date(note.createdAt).toLocaleDateString()
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+            "Updated: ",
+            new Date(note.updatedAt).toLocaleDateString()
+          ] })
+        ] })
+      ] }) }, note.id)) }) : viewMode === "by-contact" ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-6", children: groupNotesByContact().map(({ contact, notes: notes2 }) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("h4", { className: "font-medium text-slate-900 dark:text-white mb-3 flex items-center gap-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx(Users, { className: "w-4 h-4" }),
+          contact.name,
+          " (",
+          contact.number,
+          ")"
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-3", children: notes2.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 rounded-lg p-3", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h5", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                "button",
+                {
+                  onClick: () => handleEditNote(note),
+                  className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
+                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
+                }
+              ),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                "button",
+                {
+                  onClick: () => onDeleteNote(note.id),
+                  className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
+                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
+                }
+              )
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
+          note.category && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full mt-2 inline-block", children: getCategoryName(note.category) })
+        ] }, note.id)) })
+      ] }, contact.id)) }) : /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-6", children: groupNotesByCategory().map(({ category, notes: notes2 }) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "border border-slate-200 dark:border-white/10 rounded-lg p-4", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("h4", { className: "font-medium text-slate-900 dark:text-white mb-3 flex items-center gap-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "span",
+            {
+              className: "w-4 h-4 rounded-full inline-block mr-2",
+              style: { backgroundColor: category.color }
+            }
+          ),
+          category.name
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-3", children: notes2.map((note) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 rounded-lg p-3", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h5", { className: "font-medium text-slate-900 dark:text-white", children: note.title }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                "button",
+                {
+                  onClick: () => handleEditNote(note),
+                  className: "p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors",
+                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(SquarePen, { className: "w-4 h-4" })
+                }
+              ),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                "button",
+                {
+                  onClick: () => onDeleteNote(note.id),
+                  className: "p-1 text-slate-400 hover:text-rose-500 transition-colors",
+                  children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
+                }
+              )
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-600 dark:text-slate-400", children: note.content }),
+          note.contactId && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs bg-slate-100 dark:bg-surface-700 text-slate-700 dark:text-slate-300 px-2 py-1 rounded-full mt-2 inline-block", children: getContactName(note.contactId) })
+        ] }, note.id)) })
+      ] }, category.id)) })
+    ] })
+  ] });
+}
+function StyleOnboarding({ onComplete }) {
+  const [step, setStep] = reactExports.useState(1);
+  const [samples, setSamples] = reactExports.useState(["", "", ""]);
+  const [emojiUsage, setEmojiUsage] = reactExports.useState("moderate");
+  const [sentenceStyle, setSentenceStyle] = reactExports.useState("medium");
+  const [saving, setSaving] = reactExports.useState(false);
+  const handleSampleChange = (index, value) => {
+    const newSamples = [...samples];
+    newSamples[index] = value;
+    setSamples(newSamples);
+  };
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const validSamples = samples.filter((s) => s.trim().length > 0);
+      const updates = {
+        global: {
+          patterns: {
+            emojiUsage,
+            sentenceStyle,
+            endsWithPeriod: false
+            // Default to casual
+          },
+          sampleMessages: validSamples
+        }
+      };
+      await window.electron.updateStyleProfile(updates);
+      onComplete();
+    } catch (err) {
+      console.error("Failed to save wizard:", err);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-50 dark:bg-surface-800 p-6 rounded-xl border border-brand-500/20 shadow-lg", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-6", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "text-lg font-bold text-slate-900 dark:text-white", children: "Style Setup Wizard" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-500", children: "Teach the bot your vibe in 30 seconds." })
+    ] }),
+    step === 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "How many emojis do you use?" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "grid grid-cols-4 gap-2 mt-2", children: ["none", "light", "moderate", "heavy"].map((level) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setEmojiUsage(level),
+            className: `p-2 rounded-lg text-xs capitalize border ${emojiUsage === level ? "bg-brand-500 text-white border-brand-500" : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10"}`,
+            children: level
+          },
+          level
+        )) })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Sentence Length?" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "grid grid-cols-3 gap-2 mt-2", children: ["short", "medium", "long"].map((style) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setSentenceStyle(style),
+            className: `p-2 rounded-lg text-xs capitalize border ${sentenceStyle === style ? "bg-brand-500 text-white border-brand-500" : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10"}`,
+            children: style
+          },
+          style
+        )) })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          onClick: () => setStep(2),
+          className: "w-full py-2 bg-brand-600 text-white rounded-lg font-medium hover:bg-brand-500 transition-colors",
+          children: "Next: Add Samples"
+        }
+      )
+    ] }),
+    step === 2 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Paste 3 messages you've sent recently:" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "space-y-2 mt-2", children: samples.map((s, i) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            type: "text",
+            value: s,
+            onChange: (e) => handleSampleChange(i, e.target.value),
+            placeholder: `Message ${i + 1} (e.g. "On my way!" or "No worries, talk soon.")`,
+            className: "w-full px-3 py-2 text-sm rounded-lg bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 focus:ring-2 focus:ring-brand-500 outline-none"
+          },
+          i
+        )) })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setStep(1),
+            className: "flex-1 py-2 bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-300 rounded-lg font-medium hover:bg-slate-300 transition-colors",
+            children: "Back"
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: handleSave,
+            disabled: saving,
+            className: "flex-1 py-2 bg-brand-600 text-white rounded-lg font-medium hover:bg-brand-500 transition-colors disabled:opacity-50",
+            children: saving ? "Saving..." : "Finish Setup"
+          }
+        )
+      ] })
+    ] })
+  ] });
+}
+function StyleMemoryPanel() {
+  const [profile, setProfile] = reactExports.useState(null);
+  const [loading, setLoading] = reactExports.useState(false);
+  const [showWizard, setShowWizard] = reactExports.useState(false);
+  const fetchProfile = async () => {
+    setLoading(true);
+    try {
+      const res = await window.electron.getStyleProfile();
+      if (res.success && res.data) {
+        setProfile(res.data);
+      }
+    } catch (err) {
+      console.error("Failed to fetch style profile:", err);
+    } finally {
+      setLoading(false);
+    }
+  };
+  reactExports.useEffect(() => {
+    fetchProfile();
+  }, []);
+  const handleDelete = async (type, value) => {
+    if (!confirm(`Are you sure you want to delete "${value}"?`)) return;
+    if (profile) {
+      {
+        setProfile({
+          ...profile,
+          global: {
+            ...profile.global,
+            vocabulary: profile.global.vocabulary.filter((v) => v !== value)
+          }
+        });
+      }
+    }
+    try {
+      await window.electron.deleteStyleItem(type, value);
+    } catch (err) {
+      console.error("Failed to delete item:", err);
+      fetchProfile();
+    }
+  };
+  if (!profile) return null;
+  if (showWizard) {
+    return /* @__PURE__ */ jsxRuntimeExports.jsx(StyleOnboarding, { onComplete: () => {
+      setShowWizard(false);
+      fetchProfile();
+    } });
+  }
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: "Style Memory" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "The bot analyzes your sent messages to learn your style." })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "button",
+          {
+            onClick: () => setShowWizard(true),
+            className: "flex items-center gap-1 px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-600 hover:bg-brand-500/20 transition-colors text-xs font-medium",
+            children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(WandSparkles, { className: "w-3 h-3" }),
+              "Tune Style"
+            ]
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: fetchProfile,
+            className: `p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors ${loading ? "animate-spin" : ""}`,
+            title: "Refresh",
+            children: /* @__PURE__ */ jsxRuntimeExports.jsx(RefreshCw, { className: "w-4 h-4 text-slate-500" })
+          }
+        )
+      ] })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Detected Patterns" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 text-sm", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Emoji Usage" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white capitalize", children: profile.global.patterns.emojiUsage })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Sentence Length" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white capitalize", children: profile.global.patterns.sentenceStyle })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-slate-600 dark:text-slate-400", children: "Ends with Period" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "font-medium text-slate-900 dark:text-white", children: profile.global.patterns.endsWithPeriod ? "Yes" : "No" })
+          ] })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Frequent Vocabulary" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-wrap gap-2 max-h-40 overflow-y-auto custom-scrollbar", children: [
+          profile.global.vocabulary.length === 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs text-slate-400 italic", children: "No patterns learned yet." }),
+          profile.global.vocabulary.map((word) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-1 px-2 py-1 rounded-full bg-brand-500/10 border border-brand-500/20 text-brand-600 text-xs", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: word }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("button", { onClick: () => handleDelete("vocabulary", word), className: "hover:text-red-500", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-3 h-3" }) })
+          ] }, word))
+        ] })
+      ] })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-4 rounded-xl border border-slate-200 dark:border-white/5", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-xs font-bold text-slate-500 uppercase tracking-wider mb-3", children: "Learning Samples (Last 20)" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 max-h-48 overflow-y-auto custom-scrollbar", children: [
+        profile.global.sampleMessages.length === 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-4 text-xs text-slate-400 italic", children: "Send messages from your phone to start training the bot." }),
+        profile.global.sampleMessages.map((msg, i) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "p-2 rounded bg-slate-50/50 dark:bg-surface-800/50 border border-slate-100 dark:border-white/5 text-xs text-slate-700 dark:text-slate-300 italic", children: [
+          '"',
+          msg,
+          '"'
+        ] }, i))
+      ] })
+    ] })
+  ] });
+}
+const TABS = [
+  { id: "general", label: "General", icon: Settings2, description: "Identity & profile" },
+  { id: "automation", label: "Automation", icon: Zap, description: "Reply behavior & rules" },
+  { id: "memory", label: "Memory", icon: Brain, description: "Context & learning" },
+  { id: "contacts", label: "Contacts", icon: Users, description: "Access & filtering" },
+  { id: "system", label: "System", icon: Key, description: "License & developer" }
+];
 function SettingsPage() {
   const { setActivePage } = useAppStore();
   const { settings, updateSettings } = useSettingsStore();
+  const [activeTab, setActiveTab] = reactExports.useState("general");
   const [licenseKey, setLicenseKey] = reactExports.useState(settings?.licenseKey || "");
   const [isValidating, setIsValidating] = reactExports.useState(false);
   const [identity2, setIdentity] = reactExports.useState(settings?.identity || { mode: "assistant", customInstructions: "" });
@@ -14226,8 +14293,7 @@ function SettingsPage() {
   const [contactCategories, setContactCategories] = reactExports.useState(settings?.contactCategories || []);
   const [moodDetection, setMoodDetection] = reactExports.useState(settings?.moodDetection || {
     enabled: true,
-    sensitivity: "medium",
-    autoRespond: false
+    sensitivity: "medium"
   });
   const [personalAnalytics, setPersonalAnalytics] = reactExports.useState(settings?.personalAnalytics || {
     enabled: true,
@@ -14238,23 +14304,43 @@ function SettingsPage() {
   const [whitelist, setWhitelist] = reactExports.useState(settings?.whitelist || []);
   const [blacklist, setBlacklist] = reactExports.useState(settings?.blacklist || []);
   const [saveStatus, setSaveStatus] = reactExports.useState("idle");
-  reactExports.useEffect(() => {
-    loadContacts();
-  }, []);
   const loadContacts = async () => {
-    try {
-      const result = await window.electron.ipcRenderer.invoke("contacts:get-all");
-      if (result.success) {
-        setContacts(result.data || []);
-      }
-    } catch (error) {
-      console.error("Failed to load contacts:", error);
-    }
+    const result = await window.electron.ipcRenderer.invoke("contacts:get-all");
+    return result.success ? result.data || [] : [];
   };
+  reactExports.useEffect(() => {
+    let isMounted = true;
+    const run = async () => {
+      try {
+        const nextContacts = await loadContacts();
+        if (isMounted) {
+          setContacts(nextContacts);
+        }
+      } catch (error) {
+        console.error("Failed to load contacts:", error);
+      }
+    };
+    void run();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+  reactExports.useEffect(() => {
+    setWhitelist(settings?.whitelist || []);
+  }, [settings?.whitelist]);
+  reactExports.useEffect(() => {
+    setBlacklist(settings?.blacklist || []);
+  }, [settings?.blacklist]);
   const handleToggle = async (key, value) => {
     if (!settings) return;
     updateSettings({ [key]: value });
     await window.electron.saveSettings({ [key]: value });
+  };
+  const handleConversationMemoryToggle = async (enabled) => {
+    if (!settings) return;
+    const newSettings = { conversationMemory: { ...settings.conversationMemory, enabled } };
+    updateSettings(newSettings);
+    await window.electron.saveSettings(newSettings);
   };
   const handleSave = async () => {
     setSaveStatus("idle");
@@ -14292,9 +14378,7 @@ function SettingsPage() {
       const res = await window.electron.validateLicense(licenseKey);
       if (res.success && res.data) {
         const settingsRes = await window.electron.getSettings();
-        if (settingsRes.success && settingsRes.data) {
-          updateSettings(settingsRes.data);
-        }
+        if (settingsRes.success && settingsRes.data) updateSettings(settingsRes.data);
         setSaveStatus("success");
         setTimeout(() => setSaveStatus("idle"), 3e3);
       } else {
@@ -14308,110 +14392,390 @@ function SettingsPage() {
     }
   };
   if (!settings) return /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "Loading..." });
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "max-w-2xl mx-auto space-y-8", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("nav", { className: "flex items-center justify-between", children: [
+  const canSwitchEdition = FEATURE_DEFAULTS[settings.edition || "personal"].canSwitchEdition || false;
+  const memoryEnabled = settings.conversationMemory?.enabled !== false;
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "max-w-6xl mx-auto flex flex-col", style: { height: "calc(100vh - 7rem)" }, children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("nav", { className: "flex items-center justify-between pb-4 shrink-0", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs(
         "button",
         {
           onClick: () => setActivePage("home"),
           className: "flex items-center gap-2 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors",
           children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(ArrowLeft, { className: "w-5 h-5" }),
-            "Back to Dashboard"
+            /* @__PURE__ */ jsxRuntimeExports.jsx(ArrowLeft, { className: "w-4 h-4" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-sm font-medium", children: "Dashboard" })
           ]
         }
       ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h1", { className: "font-bold text-xl text-slate-900 dark:text-white", children: "Settings" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "w-8" })
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h1", { className: "text-lg font-bold text-slate-900 dark:text-white", children: "Settings" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "w-20" })
     ] }),
-    (FEATURE_DEFAULTS[settings.edition || "personal"].canSwitchEdition || false) && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "App Edition", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl flex items-center justify-between", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: "Current Edition" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "Switch between feature sets. 'Business' mode locks this setting (simulated)." })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "flex bg-slate-100 dark:bg-stone-950 p-1.5 rounded-2xl border border-slate-200 dark:border-white/5 w-full max-w-sm", children: ["personal", "business", "dev"].map((edition) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-6 flex-1 min-h-0 overflow-hidden", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("aside", { className: "w-52 shrink-0 space-y-1 overflow-y-auto", children: TABS.map(({ id, label, icon: Icon2, description }) => /* @__PURE__ */ jsxRuntimeExports.jsxs(
         "button",
         {
-          onClick: async () => {
-            if (!settings) return;
-            updateSettings({ edition });
-            await window.electron.saveSettings({ edition });
-          },
-          className: `flex-1 px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-200 uppercase tracking-wider ${settings.edition === edition ? "bg-white dark:bg-surface-800 text-brand-600 dark:text-brand-400 shadow-xl shadow-black/20 ring-1 ring-black/5" : "text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 hover:bg-black/5"}`,
-          children: edition
+          onClick: () => setActiveTab(id),
+          className: `w-full flex items-start gap-3 px-3.5 py-3 rounded-xl text-left transition-all duration-200 group ${activeTab === id ? "bg-brand-500/10 dark:bg-brand-500/15 ring-1 ring-brand-500/20" : "hover:bg-slate-100 dark:hover:bg-white/5"}`,
+          children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(Icon2, { className: `w-4 h-4 mt-0.5 shrink-0 transition-colors ${activeTab === id ? "text-brand-500" : "text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300"}` }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "min-w-0", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: `text-sm font-semibold transition-colors ${activeTab === id ? "text-brand-600 dark:text-brand-400" : "text-slate-700 dark:text-slate-200"}`, children: label }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-[11px] text-slate-400 dark:text-slate-500 leading-tight mt-0.5", children: description })
+            ] })
+          ]
         },
-        edition
-      )) })
-    ] }) }),
-    isFeatureEnabled(settings.edition || "personal", "contactManagement") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Contact Management", children: /* @__PURE__ */ jsxRuntimeExports.jsx(ContactManagementPanel, {}) }),
-    isFeatureEnabled(settings.edition || "personal", "businessProfile") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Business Profile", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-6", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Business Name" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "input",
-            {
-              type: "text",
-              value: businessProfile.name,
-              onChange: (e) => setBusinessProfile((prev) => ({ ...prev, name: e.target.value })),
-              placeholder: "JStar Films",
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-            }
-          )
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Industry" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "input",
-            {
-              type: "text",
-              value: businessProfile.industry,
-              onChange: (e) => setBusinessProfile((prev) => ({ ...prev, industry: e.target.value })),
-              placeholder: "Photography & Videography",
-              className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-            }
-          )
-        ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Target Audience" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "input",
+        id
+      )) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex-1 min-w-0 overflow-y-auto pb-24 pr-1", children: [
+        activeTab === "general" && /* @__PURE__ */ jsxRuntimeExports.jsx(
+          GeneralTab,
           {
-            type: "text",
-            value: businessProfile.targetAudience,
-            onChange: (e) => setBusinessProfile((prev) => ({ ...prev, targetAudience: e.target.value })),
-            placeholder: "Couples getting married, Corporate clients...",
-            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
+            settings,
+            identity: identity2,
+            setIdentity,
+            botName,
+            setBotName,
+            currency,
+            setCurrency,
+            businessProfile,
+            setBusinessProfile,
+            canSwitchEdition,
+            updateSettings
           }
-        )
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Brand Tone" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "grid grid-cols-2 md:grid-cols-4 gap-2", children: ["professional", "friendly", "enthusiastic", "formal"].map((t) => /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "button",
+        ),
+        activeTab === "automation" && /* @__PURE__ */ jsxRuntimeExports.jsx(
+          AutomationTab,
           {
-            onClick: () => setBusinessProfile((prev) => ({ ...prev, tone: t })),
-            className: `px-3 py-2 rounded-lg text-xs font-medium capitalize border transition-all ${businessProfile.tone === t ? "bg-brand-500/10 border-brand-500 text-brand-600" : "bg-slate-50 dark:bg-surface-800 border-slate-200 dark:border-white/10 text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5"}`,
-            children: t
-          },
-          t
-        )) })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Business Description" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "textarea",
+            settings,
+            identity: identity2,
+            setIdentity,
+            handleToggle,
+            moodDetection,
+            setMoodDetection
+          }
+        ),
+        activeTab === "memory" && /* @__PURE__ */ jsxRuntimeExports.jsx(
+          MemoryTab,
           {
-            value: businessProfile.description,
-            onChange: (e) => setBusinessProfile((prev) => ({ ...prev, description: e.target.value })),
-            placeholder: "We specialize in cinematic wedding films and high-end corporate video production...",
-            className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-4 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none text-slate-600 dark:text-slate-400"
+            settings,
+            memoryEnabled,
+            handleConversationMemoryToggle,
+            personalNotes,
+            setPersonalNotes,
+            contactCategories,
+            setContactCategories,
+            contacts,
+            personalAnalytics,
+            setPersonalAnalytics
+          }
+        ),
+        activeTab === "contacts" && /* @__PURE__ */ jsxRuntimeExports.jsx(
+          ContactsTab,
+          {
+            settings,
+            handleToggle,
+            whitelist,
+            setWhitelist,
+            blacklist,
+            setBlacklist
+          }
+        ),
+        activeTab === "system" && /* @__PURE__ */ jsxRuntimeExports.jsx(
+          SystemTab,
+          {
+            settings,
+            licenseKey,
+            setLicenseKey,
+            isValidating,
+            handleValidateLicense
           }
         )
       ] })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "fixed bottom-0 left-0 right-0 z-50", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "max-w-6xl mx-auto px-6 py-4", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between glass rounded-2xl px-6 py-3 shadow-xl shadow-black/10 border border-slate-200/60 dark:border-white/10", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-3", children: [
+        saveStatus === "success" && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-sm font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 animate-fade-in", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("svg", { className: "w-4 h-4", fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", children: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: 2, d: "M5 13l4 4L19 7" }) }),
+          "Saved successfully"
+        ] }),
+        saveStatus === "error" && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-sm font-medium text-rose-600 dark:text-rose-400 animate-fade-in", children: "Failed to save — try again" }),
+        saveStatus === "idle" && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-xs text-slate-400", children: "Changes are saved when you click Save" })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          onClick: handleSave,
+          disabled: saveStatus === "success",
+          className: `px-6 py-2.5 rounded-xl text-sm font-bold shadow-lg transition-all active:scale-95 ${saveStatus === "success" ? "bg-emerald-500 text-white shadow-emerald-500/20" : "bg-brand-600 hover:bg-brand-500 text-white shadow-brand-500/20"}`,
+          children: saveStatus === "success" ? "✓ Saved" : "Save Changes"
+        }
+      )
+    ] }) }) })
+  ] });
+}
+function GeneralTab({
+  settings,
+  identity: identity2,
+  setIdentity,
+  botName,
+  setBotName,
+  currency,
+  setCurrency,
+  businessProfile,
+  setBusinessProfile,
+  canSwitchEdition,
+  updateSettings
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TabHeader,
+      {
+        icon: /* @__PURE__ */ jsxRuntimeExports.jsx(Settings2, { className: "w-5 h-5" }),
+        title: "General",
+        subtitle: "How the bot identifies itself and your workspace preferences."
+      }
+    ),
+    canSwitchEdition && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { children: /* @__PURE__ */ jsxRuntimeExports.jsx(CardRow, { label: "Workspace Edition", hint: "Switch between feature sets. Business mode keeps the interface more constrained.", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "flex bg-slate-100 dark:bg-stone-950 p-1 rounded-xl border border-slate-200 dark:border-white/5 w-full max-w-xs", children: ["personal", "business", "dev"].map((edition) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+      "button",
+      {
+        onClick: async () => {
+          updateSettings({ edition });
+          await window.electron.saveSettings({ edition });
+        },
+        className: `flex-1 px-3 py-2 rounded-lg text-xs font-bold transition-all duration-200 uppercase tracking-wider ${settings.edition === edition ? "bg-white dark:bg-surface-800 text-brand-600 dark:text-brand-400 shadow-lg ring-1 ring-black/5" : "text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300"}`,
+        children: edition
+      },
+      edition
+    )) }) }) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs(Card, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(CardRow, { label: "Identity Mode", hint: "Choose whether replies sound like an assistant or like you.", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-100/80 p-1 dark:border-white/10 dark:bg-black/20 max-w-xs", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setIdentity((prev) => ({ ...prev, mode: "assistant" })),
+            className: `rounded-lg px-3 py-2 text-xs font-semibold transition-all ${identity2.mode === "assistant" ? "bg-white text-brand-600 shadow dark:bg-surface-800 dark:text-brand-400" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
+            children: "Assistant"
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "button",
+          {
+            onClick: () => setIdentity((prev) => ({ ...prev, mode: "me" })),
+            className: `rounded-lg px-3 py-2 text-xs font-semibold transition-all ${identity2.mode === "me" ? "bg-white text-brand-600 shadow dark:bg-surface-800 dark:text-brand-400" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
+            children: "Owner"
+          }
+        )
+      ] }) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: `rounded-lg px-3 py-2 text-xs leading-5 ${identity2.mode === "assistant" ? "bg-blue-50/70 text-blue-700 dark:bg-blue-500/10 dark:text-blue-300" : "bg-amber-50/70 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"}`, children: identity2.mode === "assistant" ? `Replies stay in assistant mode and can identify as ${botName} if asked.` : "Replies mimic your voice directly and lean on your learned style." })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs(Card, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(CardRow, { label: "Bot Name", hint: "The name the assistant can use when asked who it is.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "input",
+        {
+          type: "text",
+          value: botName,
+          onChange: (e) => setBotName(e.target.value),
+          placeholder: "JStar",
+          className: "settings-input max-w-xs"
+        }
+      ) }),
+      isFeatureEnabled(settings.edition || "personal", "currencySettings") && /* @__PURE__ */ jsxRuntimeExports.jsx(CardRow, { label: "Currency Symbol", hint: "Used in product catalog and pricing replies.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "input",
+        {
+          type: "text",
+          value: currency,
+          onChange: (e) => setCurrency(e.target.value),
+          placeholder: "₦",
+          className: "settings-input w-20"
+        }
+      ) })
+    ] }),
+    isFeatureEnabled(settings.edition || "personal", "businessProfile") && /* @__PURE__ */ jsxRuntimeExports.jsxs(Card, { title: "Business Profile", subtitle: "These fields help the model make contextual replies.", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx(FieldGroup, { label: "Business Name", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            type: "text",
+            value: businessProfile.name,
+            onChange: (e) => setBusinessProfile((prev) => ({ ...prev, name: e.target.value })),
+            placeholder: "JStar Films",
+            className: "settings-input"
+          }
+        ) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(FieldGroup, { label: "Industry", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            type: "text",
+            value: businessProfile.industry,
+            onChange: (e) => setBusinessProfile((prev) => ({ ...prev, industry: e.target.value })),
+            placeholder: "Photography & Videography",
+            className: "settings-input"
+          }
+        ) })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(FieldGroup, { label: "Target Audience", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "input",
+        {
+          type: "text",
+          value: businessProfile.targetAudience,
+          onChange: (e) => setBusinessProfile((prev) => ({ ...prev, targetAudience: e.target.value })),
+          placeholder: "Couples getting married, Corporate clients...",
+          className: "settings-input"
+        }
+      ) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(FieldGroup, { label: "Brand Tone", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "flex flex-wrap gap-2", children: ["professional", "friendly", "enthusiastic", "formal"].map((tone) => /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          onClick: () => setBusinessProfile((prev) => ({ ...prev, tone })),
+          className: `px-3 py-1.5 rounded-lg text-xs font-medium capitalize border transition-all ${businessProfile.tone === tone ? "bg-brand-500/10 border-brand-500 text-brand-600 dark:text-brand-400" : "bg-slate-50 dark:bg-surface-800 border-slate-200 dark:border-white/10 text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5"}`,
+          children: tone
+        },
+        tone
+      )) }) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(FieldGroup, { label: "Business Description", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "textarea",
+        {
+          value: businessProfile.description,
+          onChange: (e) => setBusinessProfile((prev) => ({ ...prev, description: e.target.value })),
+          placeholder: "We specialize in cinematic wedding films and high-end corporate video production...",
+          className: "settings-input h-24 resize-none"
+        }
+      ) })
+    ] })
+  ] });
+}
+function AutomationTab({
+  settings,
+  identity: identity2,
+  setIdentity,
+  handleToggle,
+  moodDetection,
+  setMoodDetection
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TabHeader,
+      {
+        icon: /* @__PURE__ */ jsxRuntimeExports.jsx(Zap, { className: "w-5 h-5" }),
+        title: "Automation",
+        subtitle: "Control how and when the bot sends replies."
+      }
+    ),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Reply Control", subtitle: "Core switches that change runtime behavior.", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-1", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Draft Mode",
+          description: "Hold replies as drafts instead of sending automatically.",
+          checked: settings.draftMode,
+          onChange: (v) => handleToggle("draftMode", v)
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Safe Mode",
+          description: "Add delays and typing indicators so replies feel natural.",
+          checked: settings.safeModeEnabled,
+          onChange: (v) => handleToggle("safeModeEnabled", v)
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Reply to Unread Backlog",
+          description: "If off, only messages after startup are eligible.",
+          checked: settings.replyToUnreadBacklog,
+          onChange: (v) => handleToggle("replyToUnreadBacklog", v)
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Human Handover",
+          description: "Pause when the contact explicitly asks for a human.",
+          checked: settings.humanHandoverEnabled,
+          onChange: (v) => handleToggle("humanHandoverEnabled", v)
+        }
+      )
     ] }) }),
-    isFeatureEnabled(settings.edition || "personal", "personalNotes") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Personal Notes", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Media Processing", subtitle: "What the bot can understand beyond text.", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-1", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Voice Notes",
+          description: "Transcribe incoming voice notes for reasoning.",
+          checked: settings.voiceEnabled,
+          onChange: (v) => handleToggle("voiceEnabled", v)
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Vision",
+          description: "Analyze incoming images, stickers, and videos.",
+          checked: settings.visionEnabled,
+          onChange: (v) => handleToggle("visionEnabled", v)
+        }
+      )
+    ] }) }),
+    isFeatureEnabled(settings.edition || "personal", "moodDetection") && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Mood Detection", subtitle: "Influences tone guidance and pause recommendations.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+      MoodDetectionPanel,
+      {
+        moodDetection,
+        onToggleEnabled: (enabled) => setMoodDetection((prev) => ({ ...prev, enabled })),
+        onSetSensitivity: (sensitivity) => setMoodDetection((prev) => ({ ...prev, sensitivity }))
+      }
+    ) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Custom Rules", subtitle: identity2.mode === "me" ? "Layered over your style profile." : "Extra instructions the model follows.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+      "textarea",
+      {
+        value: identity2.customInstructions,
+        onChange: (e) => setIdentity((prev) => ({ ...prev, customInstructions: e.target.value })),
+        placeholder: identity2.mode === "assistant" ? "e.g. Never mention price directly, always ask for a budget first." : "e.g. I never use exclamation marks. Keep it dry and brief.",
+        className: "settings-input h-28 resize-none"
+      }
+    ) })
+  ] });
+}
+function MemoryTab({
+  settings,
+  memoryEnabled,
+  handleConversationMemoryToggle,
+  personalNotes,
+  setPersonalNotes,
+  contactCategories,
+  setContactCategories,
+  contacts,
+  personalAnalytics,
+  setPersonalAnalytics
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TabHeader,
+      {
+        icon: /* @__PURE__ */ jsxRuntimeExports.jsx(Brain, { className: "w-5 h-5" }),
+        title: "Memory & Context",
+        subtitle: "What the bot remembers and the context tools it has access to."
+      }
+    ),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs(Card, { title: "Memory Model", children: [
+      FEATURE_DEFAULTS[settings.edition || "personal"].memory.enabled && /* @__PURE__ */ jsxRuntimeExports.jsx(
+        ToggleRow,
+        {
+          title: "Conversation Memory",
+          description: "Store semantic chat history per contact for retrieval during future replies.",
+          checked: memoryEnabled,
+          onChange: handleConversationMemoryToggle
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rounded-lg border border-slate-200 bg-white/70 p-3 text-xs dark:border-white/10 dark:bg-white/[0.03]", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "font-medium text-slate-900 dark:text-white", children: "Thread Lifecycle Protection" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-0.5 text-slate-500 leading-5", children: "Always on. Pause and dead-thread state persist across restarts." })
+      ] })
+    ] }),
+    (FEATURE_DEFAULTS[settings.edition || "personal"].styleLearning || FEATURE_DEFAULTS[settings.edition || "personal"].memory.enabled) && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Style Learning", subtitle: "Samples and style rules the model uses to keep your voice consistent.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(StyleMemoryPanel, {}) }),
+    isFeatureEnabled(settings.edition || "personal", "personalNotes") && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Personal Notes", subtitle: "Private notes the judge and reply generator can use for context.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
       PersonalNotesPanel,
       {
         notes: personalNotes,
@@ -14424,7 +14788,7 @@ function SettingsPage() {
         onDeleteNote: (id) => setPersonalNotes((prev) => prev.filter((note) => note.id !== id))
       }
     ) }),
-    isFeatureEnabled(settings.edition || "personal", "contactCategories") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Contact Categories", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+    isFeatureEnabled(settings.edition || "personal", "contactCategories") && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Contact Categories", subtitle: "Relationship labels for organizing contacts.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
       ContactCategoriesPanel,
       {
         categories: contactCategories,
@@ -14435,16 +14799,7 @@ function SettingsPage() {
         onDeleteCategory: (id) => setContactCategories((prev) => prev.filter((category) => category.id !== id))
       }
     ) }),
-    isFeatureEnabled(settings.edition || "personal", "moodDetection") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Mood Detection", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-      MoodDetectionPanel,
-      {
-        moodDetection,
-        onToggleEnabled: (enabled) => setMoodDetection((prev) => ({ ...prev, enabled })),
-        onSetSensitivity: (sensitivity) => setMoodDetection((prev) => ({ ...prev, sensitivity })),
-        onToggleAutoRespond: (autoRespond) => setMoodDetection((prev) => ({ ...prev, autoRespond }))
-      }
-    ) }),
-    isFeatureEnabled(settings.edition || "personal", "personalAnalytics") && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Personal Analytics", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+    isFeatureEnabled(settings.edition || "personal", "personalAnalytics") && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Personal Analytics", subtitle: "Visibility controls only. This does not change core reply logic.", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
       PersonalAnalyticsPanel,
       {
         analytics: personalAnalytics,
@@ -14453,108 +14808,28 @@ function SettingsPage() {
         onToggleWeekly: (show) => setPersonalAnalytics((prev) => ({ ...prev, showWeeklyStats: show })),
         onToggleMonthly: (show) => setPersonalAnalytics((prev) => ({ ...prev, showMonthlyStats: show }))
       }
-    ) }),
-    (FEATURE_DEFAULTS[settings.edition || "personal"].styleLearning || FEATURE_DEFAULTS[settings.edition || "personal"].memory.enabled) && /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Style Learning & Memory", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "glass p-6 rounded-2xl", children: /* @__PURE__ */ jsxRuntimeExports.jsx(StyleMemoryPanel, {}) }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Bot Identity", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "glass p-6 rounded-2xl space-y-6", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Bot Name" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "input",
-          {
-            type: "text",
-            value: botName,
-            onChange: (e) => setBotName(e.target.value),
-            placeholder: "JStar",
-            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "The name the AI will use to introduce itself." })
-      ] }),
-      isFeatureEnabled(settings.edition || "personal", "currencySettings") && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Currency Symbol" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(
-          "input",
-          {
-            type: "text",
-            value: currency,
-            onChange: (e) => setCurrency(e.target.value),
-            placeholder: "₦",
-            className: "w-full bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
-          }
-        ),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "Used for product prices (e.g. $, ₦, £)." })
-      ] })
-    ] }) }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Automation", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-6", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Draft Mode (Semi-Auto)",
-          description: "Approvals required before sending. Safer for new users.",
-          checked: settings.draftMode,
-          onChange: (v) => handleToggle("draftMode", v)
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Safe Mode (Human Mimic)",
-          description: "Adds random delays and typing indicators to avoid WhatsApp bans.",
-          checked: settings.safeModeEnabled,
-          onChange: (v) => handleToggle("safeModeEnabled", v)
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Voice Note Handling",
-          description: "Transcribe and reply to incoming voice notes (Uses Groq/Gemini).",
-          checked: settings.voiceEnabled,
-          onChange: (v) => handleToggle("voiceEnabled", v)
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Multimodal Vision",
-          description: "Analyze incoming images using Gemini Vision.",
-          checked: settings.visionEnabled,
-          onChange: (v) => handleToggle("visionEnabled", v)
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Allow Human Handover",
-          description: "If enabled, bot pauses when user asks for a human.",
-          checked: settings.humanHandoverEnabled,
-          onChange: (v) => handleToggle("humanHandoverEnabled", v)
-        }
-      ),
-      FEATURE_DEFAULTS[settings.edition || "personal"].memory.enabled && /* @__PURE__ */ jsxRuntimeExports.jsx(
-        ToggleRow,
-        {
-          title: "Conversation Memory",
-          description: "Remember past conversations per contact (requires restart).",
-          checked: settings.conversationMemory?.enabled !== false,
-          onChange: async (v) => {
-            const newSettings = {
-              conversationMemory: { ...settings.conversationMemory, enabled: v }
-            };
-            updateSettings(newSettings);
-            await window.electron.saveSettings(newSettings);
-          }
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: `flex items-center justify-between ${settings.draftMode ? "opacity-50 pointer-events-none" : ""}`, children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: "Fully Autonomous" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: "Bot replies instantly without oversight." })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-xs font-bold text-slate-400", children: settings.draftMode ? "OFF" : "ON" })
-      ] })
-    ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Targeting & Filters", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-6", children: [
+    ) })
+  ] });
+}
+function ContactsTab({
+  settings,
+  handleToggle,
+  whitelist,
+  setWhitelist,
+  blacklist,
+  setBlacklist
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TabHeader,
+      {
+        icon: /* @__PURE__ */ jsxRuntimeExports.jsx(Users, { className: "w-5 h-5" }),
+        title: "Contacts & Access",
+        subtitle: "Who the bot answers, and what gets blocked before the model runs."
+      }
+    ),
+    isFeatureEnabled(settings.edition || "personal", "contactManagement") && /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { children: /* @__PURE__ */ jsxRuntimeExports.jsx(ContactManagementPanel, {}) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "Filtering Rules", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-1", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         ToggleRow,
         {
@@ -14568,7 +14843,7 @@ function SettingsPage() {
         ToggleRow,
         {
           title: "Ignore Statuses",
-          description: "Do not reply to status updates (broadcasts).",
+          description: "Do not reply to broadcast status updates.",
           checked: settings.ignoreStatuses,
           onChange: (v) => handleToggle("ignoreStatuses", v)
         }
@@ -14577,18 +14852,18 @@ function SettingsPage() {
         ToggleRow,
         {
           title: "Unsaved Contacts Only",
-          description: "Only reply to new numbers (ignore saved friends/family).",
+          description: "Restrict automation to new numbers instead of saved contacts.",
           checked: settings.unsavedContactsOnly,
           onChange: (v) => handleToggle("unsavedContactsOnly", v)
         }
       )
     ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Access Control", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "grid gap-6 lg:grid-cols-2", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         StringListEditor,
         {
-          title: "Whitelist (Always Reply)",
-          description: "These numbers will ALWAYS get a reply, ignoring other filters/delays.",
+          title: "Whitelist",
+          description: "Always allow these numbers through the filters.",
           items: whitelist,
           setItems: setWhitelist,
           placeholder: "e.g. 2348012345678",
@@ -14598,22 +14873,39 @@ function SettingsPage() {
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         StringListEditor,
         {
-          title: "Blacklist (Ignore)",
-          description: "These numbers will NEVER get a reply.",
+          title: "Blacklist",
+          description: "Hard block these numbers from automation.",
           items: blacklist,
           setItems: setBlacklist,
           placeholder: "e.g. 2348012345678",
           color: "rose"
         }
       )
-    ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "System", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl space-y-6", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "License Key" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${settings.licenseStatus === "active" ? "bg-emerald-500/10 text-emerald-500 border border-emerald-500/20" : "bg-amber-500/10 text-amber-500 border border-amber-500/20"}`, children: settings.licenseStatus })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2", children: [
+    ] })
+  ] });
+}
+function SystemTab({
+  settings,
+  licenseKey,
+  setLicenseKey,
+  isValidating,
+  handleValidateLicense
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-6", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TabHeader,
+      {
+        icon: /* @__PURE__ */ jsxRuntimeExports.jsx(Key, { className: "w-5 h-5" }),
+        title: "System",
+        subtitle: "License, developer tools, and dangerous actions."
+      }
+    ),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Card, { title: "License", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+      CardRow,
+      {
+        label: "License Key",
+        hint: /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${settings.licenseStatus === "active" ? "bg-emerald-500/10 text-emerald-500 border border-emerald-500/20" : "bg-amber-500/10 text-amber-500 border border-amber-500/20"}`, children: settings.licenseStatus }),
+        children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2 max-w-md", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx(
             "input",
             {
@@ -14621,7 +14913,7 @@ function SettingsPage() {
               value: licenseKey,
               onChange: (e) => setLicenseKey(e.target.value),
               placeholder: "XXXX-XXXX-XXXX-XXXX",
-              className: "flex-1 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none hover:bg-slate-100 dark:hover:bg-white/5 transition-colors"
+              className: "settings-input flex-1"
             }
           ),
           /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -14629,105 +14921,82 @@ function SettingsPage() {
             {
               onClick: handleValidateLicense,
               disabled: isValidating,
-              className: "px-4 py-2 bg-slate-200 dark:bg-surface-800 text-slate-600 dark:text-slate-300 rounded-lg text-sm font-medium hover:bg-slate-300 dark:hover:bg-white/10 transition-colors disabled:opacity-50",
+              className: "px-4 py-2 bg-slate-200 dark:bg-surface-800 text-slate-600 dark:text-slate-300 rounded-lg text-sm font-medium hover:bg-slate-300 dark:hover:bg-white/10 transition-colors disabled:opacity-50 shrink-0",
               children: isValidating ? "Verifying..." : "Verify"
             }
           )
         ] })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-4", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: "Identity Mode" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bg-slate-100 dark:bg-black/20 p-1 rounded-lg flex items-center gap-1", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "button",
-              {
-                onClick: () => setIdentity((prev) => ({ ...prev, mode: "assistant" })),
-                className: `px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity2.mode === "assistant" ? "bg-white dark:bg-surface-700 shadow text-brand-600" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
-                children: "Assistant (Bot)"
-              }
-            ),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              "button",
-              {
-                onClick: () => setIdentity((prev) => ({ ...prev, mode: "me" })),
-                className: `px-3 py-1.5 rounded-md text-xs font-medium transition-all ${identity2.mode === "me" ? "bg-white dark:bg-surface-700 shadow text-brand-600" : "text-slate-500 hover:text-slate-700 dark:text-slate-400"}`,
-                children: "Me (Owner)"
-              }
-            )
-          ] })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: `p-3 rounded-lg border text-xs ${identity2.mode === "assistant" ? "bg-blue-50/50 border-blue-100 text-blue-700 dark:bg-blue-500/10 dark:border-blue-500/20 dark:text-blue-300" : "bg-purple-50/50 border-purple-100 text-purple-700 dark:bg-purple-500/10 dark:border-purple-500/20 dark:text-purple-300"}`, children: identity2.mode === "assistant" ? /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "Assistant Mode:" }),
-          " The bot will introduce itself as ",
-          botName,
-          " and use the Business Profile tone. Best for support."
-        ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: "Owner Mode:" }),
-          " The bot will pretend to be YOU. It uses your Style Profile (emojis, sentence length) and skips introductions. Best for personal replies."
-        ] }) }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-2 pt-2", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex justify-between", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-xs font-medium text-slate-500 uppercase tracking-wider", children: "Custom Rules" }),
-            identity2.mode === "me" && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-[10px] bg-brand-100 text-brand-700 px-2 py-0.5 rounded-full", children: "Applied on top of Style Profile" })
+      }
+    ) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      Card,
+      {
+        title: "Developer Zone",
+        subtitle: "Dangerous actions — handle with care.",
+        variant: "danger",
+        children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-sm font-medium text-rose-900 dark:text-rose-200", children: "Reset & Seed Database" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-rose-700/70 dark:text-rose-300/70 mt-0.5", children: "Wipes all products and loads sample data." })
           ] }),
           /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "textarea",
+            "button",
             {
-              value: identity2.customInstructions,
-              onChange: (e) => setIdentity((prev) => ({ ...prev, customInstructions: e.target.value })),
-              placeholder: identity2.mode === "assistant" ? "e.g. Never mention price directly, always ask for a budget first." : "e.g. I never use exclamation marks. I hate emojis.",
-              className: "w-full h-24 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg p-3 text-sm focus:ring-2 focus:ring-brand-500 outline-none resize-none"
+              onClick: async () => {
+                if (confirm("WARNING: This will delete all your current products and settings. Are you sure?")) {
+                  const res = await window.electron.seedDB();
+                  if (res.success) {
+                    alert("Database seeded successfully! Please restart the app.");
+                    window.location.reload();
+                  } else {
+                    alert("Failed to seed database: " + res.error);
+                  }
+                }
+              },
+              className: "px-4 py-2 bg-rose-500 hover:bg-rose-600 text-white rounded-lg text-sm font-medium transition-colors shadow-lg shadow-rose-500/20 shrink-0",
+              children: "Seed Data"
             }
           )
         ] })
-      ] })
-    ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-end gap-4 pt-4", children: [
-      saveStatus === "success" && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "text-sm font-medium text-emerald-600 dark:text-emerald-400 animate-fade-in flex items-center gap-1", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("svg", { className: "w-4 h-4", fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", children: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: 2, d: "M5 13l4 4L19 7" }) }),
-        "Settings Saved!"
-      ] }),
-      saveStatus === "error" && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-sm font-medium text-rose-600 dark:text-rose-400 animate-fade-in", children: "Failed to save" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "button",
-        {
-          onClick: handleSave,
-          disabled: saveStatus === "success",
-          className: `px-8 py-3 rounded-xl font-medium shadow-lg transition-all ${saveStatus === "success" ? "bg-emerald-500 text-white shadow-emerald-500/20" : "bg-brand-600 hover:bg-brand-500 text-white shadow-brand-500/20 active:scale-95"}`,
-          children: saveStatus === "success" ? "Saved" : "Save Changes"
-        }
-      )
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Section, { title: "Developer Zone", children: /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "glass p-6 rounded-2xl border border-rose-500/20 bg-rose-500/5 space-y-4", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-rose-900 dark:text-rose-200", children: "Reset & Seed Database" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-rose-700/70 dark:text-rose-300/70", children: `Wipes all products and loads "James's Bistro & Motors" sample data.` })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "button",
-        {
-          onClick: async () => {
-            if (confirm("WARNING: This will delete all your current products and settings. Are you sure?")) {
-              const res = await window.electron.seedDB();
-              if (res.success) {
-                alert("Database seeded successfully! Please restart the app or reload the page.");
-                window.location.reload();
-              } else {
-                alert("Failed to seed database: " + res.error);
-              }
-            }
-          },
-          className: "px-4 py-2 bg-rose-500 hover:bg-rose-600 text-white rounded-lg text-sm font-medium transition-colors shadow-lg shadow-rose-500/20",
-          children: "Seed Data"
-        }
-      )
-    ] }) }) })
+      }
+    )
   ] });
 }
-function Section({ title, children }) {
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "space-y-4", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-sm font-bold text-slate-500 uppercase tracking-wider", children: title }),
+function TabHeader({ icon, title, subtitle }) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-start gap-3 pb-2", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "mt-0.5 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-brand-500/10 text-brand-500 shrink-0", children: icon }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-xl font-bold text-slate-900 dark:text-white", children: title }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-sm text-slate-500 dark:text-slate-400", children: subtitle })
+    ] })
+  ] });
+}
+function Card({
+  title,
+  subtitle,
+  children,
+  variant = "default"
+}) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: `rounded-2xl p-5 space-y-4 ${variant === "danger" ? "glass border border-rose-500/20 bg-rose-500/5" : "glass"}`, children: [
+    title && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: `font-semibold ${variant === "danger" ? "text-rose-900 dark:text-rose-200" : "text-slate-900 dark:text-white"}`, children: title }),
+      subtitle && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 mt-0.5", children: subtitle })
+    ] }),
+    children
+  ] });
+}
+function CardRow({ label, hint, children }) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between py-2", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "min-w-0", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-sm font-medium text-slate-700 dark:text-slate-200", children: label }),
+      hint && (typeof hint === "string" ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-xs text-slate-400 mt-0.5", children: hint }) : /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "mt-0.5", children: hint }))
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "shrink-0", children })
+  ] });
+}
+function FieldGroup({ label, children }) {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "space-y-1.5", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "text-sm font-medium text-slate-700 dark:text-slate-300", children: label }),
     children
   ] });
 }
@@ -14737,23 +15006,21 @@ function ToggleRow({
   checked,
   onChange
 }) {
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: title }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: description })
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between gap-4 py-3 border-b border-slate-100 dark:border-white/5 last:border-0", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "min-w-0", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h4", { className: "text-sm font-medium text-slate-900 dark:text-white", children: title }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 leading-relaxed", children: description })
     ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative inline-block w-12 mr-2 align-middle select-none transition duration-200 ease-in", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "input",
-        {
-          type: "checkbox",
-          checked,
-          onChange: (e) => onChange(e.target.checked),
-          className: `toggle-checkbox absolute block w-6 h-6 rounded-full bg-white border-4 appearance-none cursor-pointer transition-all ${checked ? "right-0 border-brand-500" : "right-6 border-slate-300 dark:border-slate-600"}`
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: `toggle-label block overflow-hidden h-6 rounded-full cursor-pointer transition-colors ${checked ? "bg-brand-500" : "bg-slate-300 dark:bg-surface-800"}` })
-    ] })
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      "button",
+      {
+        role: "switch",
+        "aria-checked": checked,
+        onClick: () => onChange(!checked),
+        className: `relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 ${checked ? "bg-brand-500" : "bg-slate-300 dark:bg-slate-700"}`,
+        children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out mt-0.5 ${checked ? "translate-x-[22px]" : "translate-x-0.5"}` })
+      }
+    )
   ] });
 }
 function StringListEditor({
@@ -14775,26 +15042,25 @@ function StringListEditor({
     setItems([...items, clean]);
     setNewItem("");
   };
-  const handleDelete = (item) => {
-    setItems(items.filter((i) => i !== item));
-  };
+  const handleDelete = (item) => setItems(items.filter((i) => i !== item));
   const handleKeyDown = (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       handleAdd();
     }
   };
-  const colorClasses = {
-    brand: "focus:ring-brand-500 text-brand-600",
-    emerald: "focus:ring-emerald-500 text-emerald-600",
-    rose: "focus:ring-rose-500 text-rose-600"
+  const dotColor = {
+    brand: "bg-brand-500",
+    emerald: "bg-emerald-500",
+    rose: "bg-rose-500"
   };
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "glass p-6 rounded-2xl flex flex-col h-full", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-4", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-medium text-slate-900 dark:text-white", children: title }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500", children: description })
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs(Card, { children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `w-2 h-2 rounded-full ${dotColor[color]}` }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h3", { className: "font-semibold text-slate-900 dark:text-white text-sm", children: title })
     ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2 mb-4", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-xs text-slate-500 mb-3", children: description }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex gap-2 mb-3", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         "input",
         {
@@ -14803,26 +15069,26 @@ function StringListEditor({
           onChange: (e) => setNewItem(e.target.value),
           onKeyDown: handleKeyDown,
           placeholder,
-          className: `flex-1 bg-slate-50 dark:bg-surface-800 border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm outline-none transition-all ${colorClasses[color].split(" ")[0]}`
+          className: "settings-input flex-1"
         }
       ),
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         "button",
         {
           onClick: handleAdd,
-          className: `p-2 rounded-lg bg-slate-100 dark:bg-surface-700 hover:bg-slate-200 dark:hover:bg-surface-600 transition-colors ${colorClasses[color].split(" ")[1]}`,
-          children: /* @__PURE__ */ jsxRuntimeExports.jsx(Plus, { className: "w-5 h-5" })
+          className: "p-2 rounded-lg bg-slate-100 dark:bg-surface-800 hover:bg-slate-200 dark:hover:bg-white/10 transition-colors text-slate-500",
+          children: /* @__PURE__ */ jsxRuntimeExports.jsx(Plus, { className: "w-4 h-4" })
         }
       )
     ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "flex-1 overflow-y-auto max-h-48 space-y-2 pr-1 custom-scrollbar", children: items.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-6 text-xs text-slate-400 italic", children: "No numbers added" }) : items.map((item) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between p-2 rounded-lg bg-slate-50/50 dark:bg-surface-800/50 border border-slate-100 dark:border-white/5", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "max-h-40 overflow-y-auto space-y-1.5 pr-1", children: items.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "text-center py-4 text-xs text-slate-400 italic", children: "No numbers added" }) : items.map((item) => /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center justify-between px-3 py-2 rounded-lg bg-slate-50/50 dark:bg-surface-800/50 border border-slate-100 dark:border-white/5", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-sm font-mono text-slate-600 dark:text-slate-300", children: item }),
       /* @__PURE__ */ jsxRuntimeExports.jsx(
         "button",
         {
           onClick: () => handleDelete(item),
           className: "text-slate-400 hover:text-rose-500 transition-colors",
-          children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-4 h-4" })
+          children: /* @__PURE__ */ jsxRuntimeExports.jsx(Trash2, { className: "w-3.5 h-3.5" })
         }
       )
     ] }, item)) })

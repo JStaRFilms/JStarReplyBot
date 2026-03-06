@@ -1,5 +1,5 @@
 import { log } from '../logger'
-import { getSettings, incrementStats, getStats, saveStats } from '../db'
+import { getSettings, incrementStats, getStats, saveStats, trackInteraction } from '../db'
 
 export interface AnalyticsData {
     messagesSent: number
@@ -170,8 +170,6 @@ export class AnalyticsService {
         if (direction === 'sent') {
             await incrementStats({ messagesSent: 1 })
 
-            // Track Interaction (Customers Helped)
-            const { trackInteraction } = await import('../db')
             await trackInteraction(contactId)
 
             // Calculate time saved

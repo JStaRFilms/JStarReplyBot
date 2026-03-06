@@ -32,6 +32,32 @@ interface AIReplyResult {
     mediaMemory?: string
 }
 
+type NormalizedAIReplyRequest = Omit<
+    AIReplyRequest,
+    'systemPrompt' | 'history' | 'memoryHints' | 'multimodalContext' | 'multimodalAttachments' | 'ownerReplyHistory' | 'deliveryMode'
+> & {
+    systemPrompt: string
+    history: { role: 'user' | 'model'; content: string }[]
+    memoryHints: string[]
+    multimodalContext: string
+    multimodalAttachments: MultimodalAttachment[]
+    ownerReplyHistory: string[]
+    deliveryMode: 'auto_reply' | 'draft'
+}
+
+function normalizeAIReplyRequest(request: AIReplyRequest): NormalizedAIReplyRequest {
+    return {
+        systemPrompt: '',
+        history: [],
+        memoryHints: [],
+        multimodalContext: '',
+        multimodalAttachments: [],
+        ownerReplyHistory: [],
+        deliveryMode: 'auto_reply',
+        ...request
+    }
+}
+
 function countWords(text: string): number {
     return text.trim().split(/\s+/).filter(Boolean).length
 }
@@ -270,19 +296,20 @@ function buildStyleBlock(styleContext?: GlobalStyle, judgeResult?: ConversationJ
 }
 
 export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyResult | null> {
+    const normalizedRequest = normalizeAIReplyRequest(request)
     const {
         userMessage,
-        systemPrompt = '',
-        history = [],
-        memoryHints = [],
+        systemPrompt,
+        history,
+        memoryHints,
         multimodalContext,
-        multimodalAttachments = [],
+        multimodalAttachments,
         styleContext,
         judgeResult,
         threadState,
-        ownerReplyHistory = [],
-        deliveryMode = 'auto_reply'
-    } = request
+        ownerReplyHistory,
+        deliveryMode
+    } = normalizedRequest
 
     if (threadState.status === 'paused' || threadState.status === 'dead') {
         return null
@@ -480,8 +507,8 @@ FINAL RULES:
 
         const productIntent = detectProductIntent(userMessage)
 
-        if (edition === 'personal' && request.contactId) {
-            log('AI', `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
+        if (edition === 'personal' && normalizedRequest.contactId) {
+            log('AI', `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${normalizedRequest.contactId} (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
         } else {
             log('AI', `Generated ${deliveryMode} reply (mode: ${replyMode}) (sentiment: ${sentiment}, product: ${productIntent || 'none'})`)
         }

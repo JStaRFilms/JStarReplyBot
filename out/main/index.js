@@ -560,6 +560,101 @@ function normalizeApprovalItem(draft) {
     sentiment: draft.sentiment || "medium"
   };
 }
+function createDefaultThreadState(contactId) {
+  return {
+    contactId,
+    status: "active",
+    rollingMoodTrend: "unknown",
+    lastSessionState: "continuing"
+  };
+}
+function normalizeThreadState(contactId, state) {
+  const base = createDefaultThreadState(contactId);
+  const status = state?.status || base.status;
+  return {
+    ...base,
+    ...state,
+    contactId,
+    status,
+    rollingMoodTrend: state?.rollingMoodTrend || base.rollingMoodTrend,
+    lastSessionState: state?.lastSessionState || (status === "paused" ? "paused" : status === "dead" ? "dead" : base.lastSessionState)
+  };
+}
+function migrateThreadStates(rawData) {
+  const migratedSessions = Object.fromEntries(
+    Object.entries(rawData.sessions || {}).map(([contactId, session]) => [
+      contactId,
+      normalizeThreadState(contactId, {
+        status: "active",
+        lastIncomingAt: session.lastInteractionTime,
+        lastJudgeSummary: session.currentTopic ? `Migrated legacy topic: ${session.currentTopic}` : "Migrated from legacy session state"
+      })
+    ])
+  );
+  const normalizedThreadStates = Object.fromEntries(
+    Object.entries(rawData.threadStates || {}).map(([contactId, threadState]) => [
+      contactId,
+      normalizeThreadState(contactId, threadState)
+    ])
+  );
+  return {
+    ...migratedSessions,
+    ...normalizedThreadStates
+  };
+}
+function normalizeStats(stats) {
+  const uniqueContactIds = Array.from(new Set(stats?.uniqueContactIds || []));
+  const dailyUniqueContactIds = Array.from(new Set(stats?.dailyUniqueContactIds || []));
+  return {
+    ...defaultData.stats,
+    ...stats,
+    uniqueContactIds,
+    dailyUniqueContactIds,
+    customersHelped: Math.max(stats?.customersHelped || 0, uniqueContactIds.length),
+    lastResetDate: stats?.lastResetDate || defaultData.stats.lastResetDate
+  };
+}
+function normalizeStyleOverrides(styleOverrides) {
+  if (!styleOverrides) {
+    return {};
+  }
+  return {
+    ...styleOverrides,
+    vocabulary: styleOverrides.vocabulary || [],
+    bannedPhrases: styleOverrides.bannedPhrases || [],
+    sampleMessages: styleOverrides.sampleMessages || [],
+    patterns: styleOverrides.patterns ? {
+      ...defaultData.styleProfile.global.patterns,
+      ...styleOverrides.patterns
+    } : void 0
+  };
+}
+function normalizeStyleProfile(styleProfile) {
+  const perChat = Object.fromEntries(
+    Object.entries(styleProfile?.perChat || {}).map(([contactId, profile]) => [
+      contactId,
+      {
+        relationship: profile.relationship,
+        styleOverrides: normalizeStyleOverrides(profile.styleOverrides),
+        sampleMessages: profile.sampleMessages || []
+      }
+    ])
+  );
+  return {
+    global: {
+      ...defaultData.styleProfile.global,
+      ...styleProfile?.global || {},
+      vocabulary: styleProfile?.global?.vocabulary || [],
+      bannedPhrases: styleProfile?.global?.bannedPhrases || [],
+      sampleMessages: styleProfile?.global?.sampleMessages || [],
+      patterns: {
+        ...defaultData.styleProfile.global.patterns,
+        ...styleProfile?.global?.patterns || {}
+      }
+    },
+    perChat
+  };
+}
 const defaultData = {
   settings: SettingsSchema.parse({}),
   stats: {
@@ -598,56 +693,15 @@ async function initDatabase() {
   db$2 = new Low(adapter, defaultData);
   await db$2.read();
   const rawData = db$2.data || defaultData;
-  const migratedThreadStates = {
-    ...Object.fromEntries(
-      Object.entries(rawData.sessions || {}).map(([contactId, session]) => [
-        contactId,
-        {
-          contactId,
-          status: "active",
-          lastIncomingAt: session.lastInteractionTime,
-          lastJudgeSummary: session.currentTopic ? `Migrated legacy topic: ${session.currentTopic}` : "Migrated from legacy session state",
-          rollingMoodTrend: "unknown",
-          lastSessionState: "continuing"
-        }
-      ])
-    ),
-    ...rawData.threadStates || {}
-  };
-  const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem);
   db$2.data = {
-    ...defaultData,
-    ...rawData,
-    drafts: migratedDrafts,
-    threadStates: migratedThreadStates,
-    settings: SettingsSchema.parse({
-      ...rawData.settings || {},
-      moodDetection: {
-        ...defaultData.settings.moodDetection,
-        ...rawData.settings?.moodDetection || {}
-      },
-      identity: {
-        ...defaultData.settings.identity,
-        ...rawData.settings?.identity || {}
-      }
-    }),
-    stats: {
-      ...defaultData.stats,
-      ...rawData.stats || {}
-    },
-    styleProfile: {
-      ...defaultData.styleProfile,
-      ...rawData.styleProfile || {},
-      global: {
-        ...defaultData.styleProfile.global,
-        ...rawData.styleProfile?.global || {},
-        patterns: {
-          ...defaultData.styleProfile.global.patterns,
-          ...rawData.styleProfile?.global?.patterns || {}
-        }
-      },
-      perChat: rawData.styleProfile?.perChat || {}
-    }
+    settings: SettingsSchema.parse(rawData.settings || {}),
+    stats: normalizeStats(rawData.stats),
+    documents: rawData.documents || [],
+    catalog: rawData.catalog || [],
+    drafts: (rawData.drafts || []).map(normalizeApprovalItem),
+    messageContexts: rawData.messageContexts || {},
+    threadStates: migrateThreadStates(rawData),
+    styleProfile: normalizeStyleProfile(rawData.styleProfile)
   };
   await db$2.write();
 }
@@ -1759,8 +1813,7 @@ class AnalyticsService {
     }
     if (direction === "sent") {
       await incrementStats({ messagesSent: 1 });
-      const { trackInteraction: trackInteraction2 } = await Promise.resolve().then(() => db$3);
-      await trackInteraction2(contactId);
+      await trackInteraction(contactId);
       const timeSaved = this.calculateTimeSaved(messageLength, wasAutoReplied);
       await incrementStats({ timeSavedMinutes: timeSaved });
     }
@@ -3693,6 +3746,18 @@ async function generateModelText(systemPrompt, userPrompt, options = {}) {
   }
   return generateTextOnly(systemPrompt, userPrompt, options.conversationHistory);
 }
+function normalizeAIReplyRequest(request) {
+  return {
+    systemPrompt: "",
+    history: [],
+    memoryHints: [],
+    multimodalContext: "",
+    multimodalAttachments: [],
+    ownerReplyHistory: [],
+    deliveryMode: "auto_reply",
+    ...request
+  };
+}
 function countWords(text) {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
@@ -3914,19 +3979,20 @@ ${styleLines.join("\n")}
 `;
 }
 async function generateAIReply(request) {
+  const normalizedRequest = normalizeAIReplyRequest(request);
   const {
     userMessage,
-    systemPrompt = "",
-    history = [],
-    memoryHints = [],
+    systemPrompt,
+    history,
+    memoryHints,
     multimodalContext,
-    multimodalAttachments = [],
+    multimodalAttachments,
     styleContext,
     judgeResult,
     threadState,
-    ownerReplyHistory = [],
-    deliveryMode = "auto_reply"
-  } = request;
+    ownerReplyHistory,
+    deliveryMode
+  } = normalizedRequest;
   if (threadState.status === "paused" || threadState.status === "dead") {
     return null;
   }
@@ -4108,8 +4174,8 @@ FINAL RULES:
       return null;
     }
     const productIntent = detectProductIntent(userMessage);
-    if (edition === "personal" && request.contactId) {
-      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${request.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
+    if (edition === "personal" && normalizedRequest.contactId) {
+      log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) for ${normalizedRequest.contactId} (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
     } else {
       log("AI", `Generated ${deliveryMode} reply (mode: ${replyMode}) (sentiment: ${sentiment}, product: ${productIntent || "none"})`);
     }
@@ -4782,7 +4848,15 @@ ${JSON.stringify({
         clichesToAvoid: normalizeTextList(parsed.clichesToAvoid)
       }, ownerReplyWindow);
     } catch (error) {
-      log("WARN", `[Judge] Falling back to heuristic judge: ${error}`);
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      log("WARN", `[Judge] Falling back to heuristic judge for ${input.rollingState.contactId}: ${errorMessage}`);
+      log("DEBUG", `[Judge] Fallback context: ${JSON.stringify({
+        currentIncomingAt: input.currentIncomingAt,
+        stateStatus: input.rollingState.status,
+        recentThreadHistoryCount: input.recentThreadHistory.length,
+        ownerReplyHistoryCount: input.ownerReplyHistory.length,
+        incomingPreview: input.currentIncomingBatch.slice(0, 120)
+      })}`);
       return fallback;
     }
   }

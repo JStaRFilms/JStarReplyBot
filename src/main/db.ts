@@ -9,6 +9,8 @@ import type {
     DraftMessage,
     CatalogItem,
     StyleProfile,
+    GlobalStyle,
+    PerChatStyle,
     ThreadLifecycleState
 } from '../shared/types'
 import { SettingsSchema } from '../shared/types'
@@ -25,12 +27,147 @@ interface DatabaseSchema {
     styleProfile: StyleProfile
 }
 
+type LegacySessionRecord = {
+    contactId?: string
+    lastInteractionTime?: number
+    currentTopic?: string
+}
+
+type LegacyDatabaseSchema = Partial<DatabaseSchema> & {
+    sessions?: Record<string, LegacySessionRecord>
+    stats?: Partial<Stats>
+    threadStates?: Record<string, Partial<ThreadLifecycleState>>
+    styleProfile?: Partial<StyleProfile> & {
+        global?: Partial<GlobalStyle>
+        perChat?: Record<string, Partial<PerChatStyle>>
+    }
+}
+
 function normalizeApprovalItem(draft: DraftMessage): DraftMessage {
     return {
         ...draft,
         status: draft.status || 'draft',
         proposedReply: draft.proposedReply || '',
         sentiment: draft.sentiment || 'medium'
+    }
+}
+
+function createDefaultThreadState(contactId: string): ThreadLifecycleState {
+    return {
+        contactId,
+        status: 'active',
+        rollingMoodTrend: 'unknown',
+        lastSessionState: 'continuing'
+    }
+}
+
+function normalizeThreadState(
+    contactId: string,
+    state?: Partial<ThreadLifecycleState>
+): ThreadLifecycleState {
+    const base = createDefaultThreadState(contactId)
+    const status = state?.status || base.status
+
+    return {
+        ...base,
+        ...state,
+        contactId,
+        status,
+        rollingMoodTrend: state?.rollingMoodTrend || base.rollingMoodTrend,
+        lastSessionState: state?.lastSessionState
+            || (status === 'paused'
+                ? 'paused'
+                : status === 'dead'
+                    ? 'dead'
+                    : base.lastSessionState)
+    }
+}
+
+function migrateThreadStates(rawData: LegacyDatabaseSchema): Record<string, ThreadLifecycleState> {
+    const migratedSessions = Object.fromEntries(
+        Object.entries(rawData.sessions || {}).map(([contactId, session]) => ([
+            contactId,
+            normalizeThreadState(contactId, {
+                status: 'active',
+                lastIncomingAt: session.lastInteractionTime,
+                lastJudgeSummary: session.currentTopic
+                    ? `Migrated legacy topic: ${session.currentTopic}`
+                    : 'Migrated from legacy session state'
+            })
+        ]))
+    )
+
+    const normalizedThreadStates = Object.fromEntries(
+        Object.entries(rawData.threadStates || {}).map(([contactId, threadState]) => ([
+            contactId,
+            normalizeThreadState(contactId, threadState)
+        ]))
+    )
+
+    return {
+        ...migratedSessions,
+        ...normalizedThreadStates
+    }
+}
+
+function normalizeStats(stats?: Partial<Stats>): Stats {
+    const uniqueContactIds = Array.from(new Set(stats?.uniqueContactIds || []))
+    const dailyUniqueContactIds = Array.from(new Set(stats?.dailyUniqueContactIds || []))
+
+    return {
+        ...defaultData.stats,
+        ...stats,
+        uniqueContactIds,
+        dailyUniqueContactIds,
+        customersHelped: Math.max(stats?.customersHelped || 0, uniqueContactIds.length),
+        lastResetDate: stats?.lastResetDate || defaultData.stats.lastResetDate
+    }
+}
+
+function normalizeStyleOverrides(styleOverrides?: Partial<GlobalStyle>): Partial<GlobalStyle> {
+    if (!styleOverrides) {
+        return {}
+    }
+
+    return {
+        ...styleOverrides,
+        vocabulary: styleOverrides.vocabulary || [],
+        bannedPhrases: styleOverrides.bannedPhrases || [],
+        sampleMessages: styleOverrides.sampleMessages || [],
+        patterns: styleOverrides.patterns
+            ? {
+                ...defaultData.styleProfile.global.patterns,
+                ...styleOverrides.patterns
+            }
+            : undefined
+    }
+}
+
+function normalizeStyleProfile(styleProfile?: LegacyDatabaseSchema['styleProfile']): StyleProfile {
+    const perChat = Object.fromEntries(
+        Object.entries(styleProfile?.perChat || {}).map(([contactId, profile]) => ([
+            contactId,
+            {
+                relationship: profile.relationship,
+                styleOverrides: normalizeStyleOverrides(profile.styleOverrides),
+                sampleMessages: profile.sampleMessages || []
+            }
+        ]))
+    )
+
+    return {
+        global: {
+            ...defaultData.styleProfile.global,
+            ...(styleProfile?.global || {}),
+            vocabulary: styleProfile?.global?.vocabulary || [],
+            bannedPhrases: styleProfile?.global?.bannedPhrases || [],
+            sampleMessages: styleProfile?.global?.sampleMessages || [],
+            patterns: {
+                ...defaultData.styleProfile.global.patterns,
+                ...(styleProfile?.global?.patterns || {})
+            }
+        },
+        perChat
     }
 }
 
@@ -76,65 +213,17 @@ export async function initDatabase(): Promise<void> {
 
     await db.read()
 
-    const rawData = (db.data || defaultData) as DatabaseSchema & {
-        sessions?: Record<string, { contactId: string; lastInteractionTime: number; currentTopic?: string }>
-    }
+    const rawData = (db.data || defaultData) as LegacyDatabaseSchema
 
-    const migratedThreadStates = {
-        ...Object.fromEntries(
-            Object.entries(rawData.sessions || {}).map(([contactId, session]) => ([
-                contactId,
-                {
-                    contactId,
-                    status: 'active' as const,
-                    lastIncomingAt: session.lastInteractionTime,
-                    lastJudgeSummary: session.currentTopic
-                        ? `Migrated legacy topic: ${session.currentTopic}`
-                        : 'Migrated from legacy session state',
-                    rollingMoodTrend: 'unknown' as const,
-                    lastSessionState: 'continuing' as const
-                }
-            ]))
-        ),
-        ...(rawData.threadStates || {})
-    }
-
-    const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem)
-
-    // Ensure defaults exist (Deep merge for settings and stats)
     db.data = {
-        ...defaultData,
-        ...rawData,
-        drafts: migratedDrafts,
-        threadStates: migratedThreadStates,
-        settings: SettingsSchema.parse({
-            ...(rawData.settings || {}),
-            moodDetection: {
-                ...defaultData.settings.moodDetection,
-                ...(rawData.settings?.moodDetection || {})
-            },
-            identity: {
-                ...defaultData.settings.identity,
-                ...(rawData.settings?.identity || {})
-            }
-        }),
-        stats: {
-            ...defaultData.stats,
-            ...(rawData.stats || {})
-        },
-        styleProfile: {
-            ...defaultData.styleProfile,
-            ...(rawData.styleProfile || {}),
-            global: {
-                ...defaultData.styleProfile.global,
-                ...(rawData.styleProfile?.global || {}),
-                patterns: {
-                    ...defaultData.styleProfile.global.patterns,
-                    ...(rawData.styleProfile?.global?.patterns || {})
-                }
-            },
-            perChat: rawData.styleProfile?.perChat || {}
-        }
+        settings: SettingsSchema.parse(rawData.settings || {}),
+        stats: normalizeStats(rawData.stats),
+        documents: rawData.documents || [],
+        catalog: rawData.catalog || [],
+        drafts: (rawData.drafts || []).map(normalizeApprovalItem),
+        messageContexts: rawData.messageContexts || {},
+        threadStates: migrateThreadStates(rawData),
+        styleProfile: normalizeStyleProfile(rawData.styleProfile)
     }
     await db.write()
 }

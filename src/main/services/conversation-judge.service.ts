@@ -353,7 +353,15 @@ class ConversationJudgeService {
                 clichesToAvoid: normalizeTextList(parsed.clichesToAvoid)
             }, ownerReplyWindow)
         } catch (error) {
-            log('WARN', `[Judge] Falling back to heuristic judge: ${error}`)
+            const errorMessage = error instanceof Error ? error.message : String(error)
+            log('WARN', `[Judge] Falling back to heuristic judge for ${input.rollingState.contactId}: ${errorMessage}`)
+            log('DEBUG', `[Judge] Fallback context: ${JSON.stringify({
+                currentIncomingAt: input.currentIncomingAt,
+                stateStatus: input.rollingState.status,
+                recentThreadHistoryCount: input.recentThreadHistory.length,
+                ownerReplyHistoryCount: input.ownerReplyHistory.length,
+                incomingPreview: input.currentIncomingBatch.slice(0, 120)
+            })}`)
             return fallback
         }
     }

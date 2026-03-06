@@ -32,7 +32,7 @@ export default function SettingsPage() {
     const [licenseKey, setLicenseKey] = useState(settings?.licenseKey || '')
     const [isValidating, setIsValidating] = useState(false)
     const [identity, setIdentity] = useState(settings?.identity || { mode: 'assistant' as const, customInstructions: '' })
-    const [contacts, setContacts] = useState([])
+    const [contacts, setContacts] = useState<Settings['contacts']>([])
     const [businessProfile, setBusinessProfile] = useState(settings?.businessProfile || {
         name: '',
         industry: '',
@@ -58,22 +58,37 @@ export default function SettingsPage() {
     const [blacklist, setBlacklist] = useState<string[]>(settings?.blacklist || [])
     const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle')
 
-    useEffect(() => { void loadContacts() }, [])
+    const loadContacts = async (): Promise<Settings['contacts']> => {
+        const result = await window.electron.ipcRenderer.invoke('contacts:get-all')
+        return result.success ? (result.data || []) : []
+    }
+
+    useEffect(() => {
+        let isMounted = true
+
+        const run = async () => {
+            try {
+                const nextContacts = await loadContacts()
+                if (isMounted) {
+                    setContacts(nextContacts)
+                }
+            } catch (error) {
+                console.error('Failed to load contacts:', error)
+            }
+        }
+
+        void run()
+
+        return () => {
+            isMounted = false
+        }
+    }, [])
     useEffect(() => {
         setWhitelist(settings?.whitelist || [])
     }, [settings?.whitelist])
     useEffect(() => {
         setBlacklist(settings?.blacklist || [])
     }, [settings?.blacklist])
-
-    const loadContacts = async () => {
-        try {
-            const result = await window.electron.ipcRenderer.invoke('contacts:get-all')
-            if (result.success) setContacts(result.data || [])
-        } catch (error) {
-            console.error('Failed to load contacts:', error)
-        }
-    }
 
     const handleToggle = async (key: keyof Settings, value: boolean) => {
         if (!settings) return
