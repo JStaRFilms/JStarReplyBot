@@ -3819,6 +3819,25 @@ function isOverreachingForShortAck(reply) {
   const sentenceCount = trimmed.split(/[.!?]+/).map((segment) => segment.trim()).filter(Boolean).length;
   return hasExplicitQuestion(trimmed) || countWords(trimmed) > 8 || sentenceCount > 1;
 }
+function normalizeForReuseCheck(text) {
+  return text.toLowerCase().replace(/\[[^\]]+\]/g, " ").replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+function isTooSimilarToPriorReply(reply, priorReplies) {
+  if (countWords(reply) < 3) {
+    return false;
+  }
+  const normalizedReply = normalizeForReuseCheck(reply);
+  if (!normalizedReply) {
+    return false;
+  }
+  return priorReplies.some((priorReply) => {
+    const normalizedPrior = normalizeForReuseCheck(priorReply);
+    if (!normalizedPrior || normalizedPrior.length < 8) {
+      return false;
+    }
+    return normalizedReply === normalizedPrior || normalizedReply.includes(normalizedPrior) || normalizedPrior.includes(normalizedReply);
+  });
+}
 async function rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, originalReply) {
   const rewriteSystemPrompt = [
     fullSystemPrompt,
@@ -3838,6 +3857,28 @@ SHORT ACKNOWLEDGEMENT REWRITE:
     `Incoming message: ${userMessage}`,
     `Overreaching draft: ${originalReply}`,
     "Rewrite it as a short acknowledgement."
+  ].join("\n");
+  const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim();
+  return rewritten || originalReply;
+}
+async function rewriteAsFreshReply(fullSystemPrompt, userMessage, originalReply, priorReplies) {
+  const rewriteSystemPrompt = [
+    fullSystemPrompt,
+    `
+FRESH REPLY REWRITE:
+- The draft below repeats or continues one of the owner's earlier replies too closely.
+- Write a fresh reply to the latest incoming message.
+- Match tone and brevity, but not wording.
+- Do not repeat, quote, or lightly paraphrase any prior owner reply.
+- Respond to the latest incoming message first.
+`
+  ].join("\n");
+  const rewriteUserPrompt = [
+    `Latest incoming message: ${userMessage}`,
+    `Draft that is too similar to an earlier reply: ${originalReply}`,
+    `Prior owner replies to avoid reusing:
+${priorReplies.slice(0, 6).map((reply) => `- ${reply}`).join("\n")}`,
+    "Rewrite the draft so it feels natural and new."
   ].join("\n");
   const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim();
   return rewritten || originalReply;
@@ -3873,6 +3914,7 @@ async function generateAIReply(request) {
     userMessage,
     systemPrompt = "",
     history = [],
+    memoryHints = [],
     multimodalContext,
     multimodalAttachments = [],
     styleContext,
@@ -3908,9 +3950,9 @@ ${context.join("\n\n")}
     const historyLines = [];
     for (const item of history) {
       if (item.role === "user") {
-        historyLines.push(`[Contact]: ${item.content}`);
+        historyLines.push(`[Previous contact message]: ${item.content}`);
       } else {
-        historyLines.push(`[YOUR OWN REPLY]: ${item.content}`);
+        historyLines.push(`[Previous owner reply]: ${item.content}`);
       }
     }
     const historyBlock = historyLines.length > 0 ? `
@@ -3918,11 +3960,17 @@ ${context.join("\n\n")}
 ${historyLines.join("\n")}
 --- END CONVERSATION THREAD ---
 ` : "";
+    const memoryHintsBlock = memoryHints.length > 0 ? `
+--- RELEVANT EARLIER CONTEXT ---
+${memoryHints.map((hint) => `- ${hint}`).join("\n")}
+Use this only as background context when helpful. Do not quote it or continue it as if it were the latest turn.
+--- END RELEVANT EARLIER CONTEXT ---
+` : "";
     const ownerHistoryBlock = ownerReplyHistory.length > 0 ? `
---- YOUR RECENT MESSAGES (GROUND TRUTH — THIS IS HOW YOU TALK) ---
-${ownerReplyHistory.slice(0, 5).map((message) => `> ${message}`).join("\n")}
-IMPORTANT: The messages above are real messages YOU sent in this thread. Study them. Your next reply MUST match their tone, energy, length, vocabulary, and vibe. They are your #1 style reference.
---- END YOUR RECENT MESSAGES ---
+--- RECENT OWNER STYLE REFERENCES ---
+${ownerReplyHistory.slice(0, 5).map((message) => `- ${message}`).join("\n")}
+Use these only to calibrate tone, brevity, and vocabulary. Do not repeat them verbatim, continue an old thought, or reuse the same line.
+--- END RECENT OWNER STYLE REFERENCES ---
 ` : "";
     const multimodalBlock = multimodalContext ? `
 --- MEDIA CONTEXT ---
@@ -3952,9 +4000,10 @@ Description: ${profile.description || "None"}
 `;
     const baseIdentityPrompt = identityMode === "me" ? `
 You are the owner of this WhatsApp account.
-Write exactly like the owner would write.
+Write like the owner would naturally text in this chat.
 Do not present yourself as an AI.
-Your MOST IMPORTANT reference for how to write is the conversation thread and your own recent messages. Clone your own energy.
+Respond to the latest incoming message first.
+Use past owner messages only as style reference, never as lines to repeat.
 ` : `
 You are ${botName}, a helpful AI assistant working for ${profile.name || "the owner"}.
 ${profileBlock}
@@ -3980,11 +4029,10 @@ MINIMAL REACTION MODE:
       situationalGuidanceBlock = `
 CONVERSATIONAL MODE:
 - This is casual mid-conversation banter.
-- Reply naturally like a friend would — 1 to 2 sentences max.
-- Match the energy and length of YOUR recent messages in this thread.
-- Add your own take or reaction. Do NOT just agree or echo what they said.
-- Bring personality. Look at your own recent messages in this thread and keep that same energy.
-- Do NOT parrot their words back. Say something DIFFERENT that shows you have your own perspective.
+- Reply naturally like a friend would - 1 to 2 sentences max.
+- Match the owner's tone and brevity, not the exact wording of any earlier reply.
+- Add a fresh reaction or take. Do not just agree, echo, or continue an unfinished earlier line.
+- Focus on the latest incoming message, then keep the thread moving naturally.
 - No questions unless the conversation naturally calls for one.
 - No assistant-speak. No motivational quotes. No over-explaining.
 `;
@@ -4000,6 +4048,7 @@ ${customInstructions}
       styleBlock,
       catalogBlock,
       contextBlock,
+      memoryHintsBlock,
       historyBlock,
       ownerHistoryBlock,
       multimodalBlock,
@@ -4011,14 +4060,14 @@ FINAL RULES:
 1. Produce only the reply text. Nothing else.
 2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
 3. No fake empathy. No motivational padding. Be human, direct, and grounded.
-4. CRITICAL: Look at the messages labeled [YOUR OWN REPLY] in the conversation thread. Those are how you ACTUALLY talk. Match that energy exactly — same length, same slang, same vibe. They are your ground truth.
-5. If session state is continuing or unresolved, write like the thread is already in motion. No greeting. No reset.
+4. Follow the latest incoming message first. Earlier replies are context, not templates.
+5. Match tone and brevity from prior owner replies, but never reuse a whole line or lightly paraphrase one.
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
 7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
 9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
 10. Do NOT end with a question unless the contact explicitly needs help with something.
-11. Never say "same here" or repeat what the contact just said. Bring your own perspective.
+11. Never continue an older owner message as if it were the next line in the thread.
 `
     ].join("\n");
     const conversationMessages = buildConversationMessages(history, userMessage);
@@ -4041,6 +4090,18 @@ FINAL RULES:
     }
     if (replyMode === "short_ack" && isOverreachingForShortAck(cleanedResponse)) {
       cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse);
+    }
+    const priorReplyCandidates = [
+      ...history.filter((item) => item.role === "model").map((item) => item.content),
+      ...ownerReplyHistory
+    ];
+    if (isTooSimilarToPriorReply(cleanedResponse, priorReplyCandidates)) {
+      cleanedResponse = await rewriteAsFreshReply(
+        fullSystemPrompt,
+        userMessage,
+        cleanedResponse,
+        priorReplyCandidates
+      );
     }
     cleanedResponse = cleanedResponse.trim();
     if (!cleanedResponse) {
@@ -5375,48 +5436,38 @@ ${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
       const existingThreadState = await threadLifecycleService.getState(contactNumber);
       await threadLifecycleService.recordIncoming(contactNumber, batchTimestamp);
       log("INFO", `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`);
-      if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
-        try {
-          await embedMessage(contactNumber, "user", effectiveQuery, combinedMultimodal || void 0);
-        } catch (embedError) {
-          log("WARN", `Failed to embed user message: ${embedError}`);
-        }
-      }
       let history = [];
+      let memoryHints = [];
       const ownerReplyHistory = [];
       try {
         if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-          const semanticMemories = await recallMemory(contactNumber, combinedQuery, 5);
-          const recentMemories = await getRecentHistory(contactNumber, 5);
-          const seenTexts = /* @__PURE__ */ new Set();
-          const mergedHistory = [];
-          for (const mem of semanticMemories) {
-            if (!seenTexts.has(mem.text)) {
-              seenTexts.add(mem.text);
-              const content = mem.mediaContext ? `${mem.text}
-[Media: ${mem.mediaContext}]` : mem.text;
-              if (mem.role === "owner") {
-                ownerReplyHistory.push(content);
-              } else {
-                const role = mem.role === "assistant" ? "model" : "user";
-                mergedHistory.push({ role, content });
-              }
-            }
-          }
+          const semanticQuery = combinedQuery || combinedMultimodal || effectiveQuery;
+          const [semanticMemories, recentMemoriesRaw] = await Promise.all([
+            recallMemory(contactNumber, semanticQuery, 5),
+            getRecentHistory(contactNumber, 8)
+          ]);
+          const recentMemories = recentMemoriesRaw.filter((mem) => !(mem.role === "user" && mem.text === effectiveQuery)).sort((a, b) => a.timestamp - b.timestamp);
           for (const mem of recentMemories) {
-            if (!seenTexts.has(mem.text)) {
-              seenTexts.add(mem.text);
-              const content = mem.mediaContext ? `${mem.text}
+            const content = mem.mediaContext ? `${mem.text}
 [Media: ${mem.mediaContext}]` : mem.text;
-              if (mem.role === "owner") {
-                ownerReplyHistory.push(content);
-              } else {
-                const role = mem.role === "assistant" ? "model" : "user";
-                mergedHistory.push({ role, content });
-              }
+            if (mem.role === "owner") {
+              ownerReplyHistory.push(content);
+              continue;
             }
+            history.push({
+              role: mem.role === "assistant" ? "model" : "user",
+              content
+            });
           }
-          history = mergedHistory;
+          const recentMemoryKeys = new Set(
+            recentMemories.map((mem) => `${mem.role}:${mem.text}:${mem.mediaContext}`)
+          );
+          memoryHints = semanticMemories.filter((mem) => !recentMemoryKeys.has(`${mem.role}:${mem.text}:${mem.mediaContext}`)).sort((a, b) => b.relevance - a.relevance).slice(0, 4).map((mem) => {
+            const prefix = mem.role === "assistant" ? "Earlier owner reply" : mem.role === "owner" ? "Earlier manual owner message" : "Earlier contact message";
+            const content = mem.mediaContext ? `${mem.text}
+[Media: ${mem.mediaContext}]` : mem.text;
+            return `${prefix}: ${content}`;
+          });
           log("DEBUG", `[Memory] Retrieved ${semanticMemories.length} semantic + ${recentMemories.length} recent memories for ${contactName}`);
         } else {
           const fetchedMessages = await chat.fetchMessages({ limit: 30 });
@@ -5426,9 +5477,10 @@ ${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
             const role = m.fromMe ? "model" : "user";
             const content = context ? `${m.body}
 [Context: ${context}]` : m.body;
-            return { role, content };
+            const timestamp = typeof m.timestamp === "number" ? m.timestamp * 1e3 : 0;
+            return { role, content, timestamp };
           });
-          history = await Promise.all(historyPromises);
+          history = (await Promise.all(historyPromises)).sort((a, b) => a.timestamp - b.timestamp).map(({ role, content }) => ({ role, content }));
         }
       } catch (histError) {
         log("WARN", `Failed to fetch history: ${histError}`);
@@ -5438,6 +5490,13 @@ ${combinedMultimodal}` : combinedMultimodal : effectiveQuery;
         const ownerFullMessage = ownerContext.ownerMediaContext ? `${ownerContext.ownerMessage}
 ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         ownerReplyHistory.unshift(ownerFullMessage);
+      }
+      if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
+        try {
+          await embedMessage(contactNumber, "user", effectiveQuery, combinedMultimodal || void 0);
+        } catch (embedError) {
+          log("WARN", `Failed to embed user message: ${embedError}`);
+        }
       }
       let styleContext;
       if (features.styleLearning) {
@@ -5510,6 +5569,7 @@ ${ownerContext.ownerMediaContext}` : ownerContext.ownerMessage;
         userMessage: combinedQuery,
         systemPrompt: settings.systemPrompt,
         history,
+        memoryHints,
         multimodalContext: combinedMultimodal,
         multimodalAttachments: combinedAttachments,
         styleContext,

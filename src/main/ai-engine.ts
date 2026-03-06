@@ -13,6 +13,7 @@ interface AIReplyRequest {
     userMessage: string
     systemPrompt?: string
     history?: { role: 'user' | 'model'; content: string }[]
+    memoryHints?: string[]
     multimodalContext?: string
     multimodalAttachments?: MultimodalAttachment[]
     styleContext?: GlobalStyle
@@ -145,6 +146,38 @@ function isOverreachingForShortAck(reply: string): boolean {
     return hasExplicitQuestion(trimmed) || countWords(trimmed) > 8 || sentenceCount > 1
 }
 
+function normalizeForReuseCheck(text: string): string {
+    return text
+        .toLowerCase()
+        .replace(/\[[^\]]+\]/g, ' ')
+        .replace(/[^\w\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+}
+
+function isTooSimilarToPriorReply(reply: string, priorReplies: string[]): boolean {
+    if (countWords(reply) < 3) {
+        return false
+    }
+
+    const normalizedReply = normalizeForReuseCheck(reply)
+    if (!normalizedReply) {
+        return false
+    }
+
+    return priorReplies.some(priorReply => {
+        const normalizedPrior = normalizeForReuseCheck(priorReply)
+
+        if (!normalizedPrior || normalizedPrior.length < 8) {
+            return false
+        }
+
+        return normalizedReply === normalizedPrior
+            || normalizedReply.includes(normalizedPrior)
+            || normalizedPrior.includes(normalizedReply)
+    })
+}
+
 async function rewriteAsShortAcknowledgement(
     fullSystemPrompt: string,
     userMessage: string,
@@ -169,6 +202,35 @@ SHORT ACKNOWLEDGEMENT REWRITE:
         `Incoming message: ${userMessage}`,
         `Overreaching draft: ${originalReply}`,
         'Rewrite it as a short acknowledgement.'
+    ].join('\n')
+
+    const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim()
+    return rewritten || originalReply
+}
+
+async function rewriteAsFreshReply(
+    fullSystemPrompt: string,
+    userMessage: string,
+    originalReply: string,
+    priorReplies: string[]
+): Promise<string> {
+    const rewriteSystemPrompt = [
+        fullSystemPrompt,
+        `
+FRESH REPLY REWRITE:
+- The draft below repeats or continues one of the owner's earlier replies too closely.
+- Write a fresh reply to the latest incoming message.
+- Match tone and brevity, but not wording.
+- Do not repeat, quote, or lightly paraphrase any prior owner reply.
+- Respond to the latest incoming message first.
+`
+    ].join('\n')
+
+    const rewriteUserPrompt = [
+        `Latest incoming message: ${userMessage}`,
+        `Draft that is too similar to an earlier reply: ${originalReply}`,
+        `Prior owner replies to avoid reusing:\n${priorReplies.slice(0, 6).map(reply => `- ${reply}`).join('\n')}`,
+        'Rewrite the draft so it feels natural and new.'
     ].join('\n')
 
     const rewritten = (await generateModelText(rewriteSystemPrompt, rewriteUserPrompt)).trim()
@@ -208,6 +270,7 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
         userMessage,
         systemPrompt = '',
         history = [],
+        memoryHints = [],
         multimodalContext,
         multimodalAttachments = [],
         styleContext,
@@ -242,24 +305,24 @@ export async function generateAIReply(request: AIReplyRequest): Promise<AIReplyR
             ? `\n--- KNOWLEDGE ---\n${context.join('\n\n')}\n--- END KNOWLEDGE ---\n`
             : ''
 
-        // ========== GROUND TRUTH HISTORY ==========
-        // Label owner messages as GROUND TRUTH so the model knows
-        // exactly how the owner talks and can clone that energy.
         const historyLines: string[] = []
         for (const item of history) {
             if (item.role === 'user') {
-                historyLines.push(`[Contact]: ${item.content}`)
+                historyLines.push(`[Previous contact message]: ${item.content}`)
             } else {
-                historyLines.push(`[YOUR OWN REPLY]: ${item.content}`)
+                historyLines.push(`[Previous owner reply]: ${item.content}`)
             }
         }
         const historyBlock = historyLines.length > 0
             ? `\n--- CONVERSATION THREAD ---\n${historyLines.join('\n')}\n--- END CONVERSATION THREAD ---\n`
             : ''
 
-        // Owner reply history: strongly frame as style reference
+        const memoryHintsBlock = memoryHints.length > 0
+            ? `\n--- RELEVANT EARLIER CONTEXT ---\n${memoryHints.map(hint => `- ${hint}`).join('\n')}\nUse this only as background context when helpful. Do not quote it or continue it as if it were the latest turn.\n--- END RELEVANT EARLIER CONTEXT ---\n`
+            : ''
+
         const ownerHistoryBlock = ownerReplyHistory.length > 0
-            ? `\n--- YOUR RECENT MESSAGES (GROUND TRUTH — THIS IS HOW YOU TALK) ---\n${ownerReplyHistory.slice(0, 5).map(message => `> ${message}`).join('\n')}\nIMPORTANT: The messages above are real messages YOU sent in this thread. Study them. Your next reply MUST match their tone, energy, length, vocabulary, and vibe. They are your #1 style reference.\n--- END YOUR RECENT MESSAGES ---\n`
+            ? `\n--- RECENT OWNER STYLE REFERENCES ---\n${ownerReplyHistory.slice(0, 5).map(message => `- ${message}`).join('\n')}\nUse these only to calibrate tone, brevity, and vocabulary. Do not repeat them verbatim, continue an old thought, or reuse the same line.\n--- END RECENT OWNER STYLE REFERENCES ---\n`
             : ''
 
         const multimodalBlock = multimodalContext
@@ -293,9 +356,10 @@ Description: ${profile.description || 'None'}
         const baseIdentityPrompt = identityMode === 'me'
             ? `
 You are the owner of this WhatsApp account.
-Write exactly like the owner would write.
+Write like the owner would naturally text in this chat.
 Do not present yourself as an AI.
-Your MOST IMPORTANT reference for how to write is the conversation thread and your own recent messages. Clone your own energy.
+Respond to the latest incoming message first.
+Use past owner messages only as style reference, never as lines to repeat.
 `
             : `
 You are ${botName}, a helpful AI assistant working for ${profile.name || 'the owner'}.
@@ -329,11 +393,10 @@ MINIMAL REACTION MODE:
             situationalGuidanceBlock = `
 CONVERSATIONAL MODE:
 - This is casual mid-conversation banter.
-- Reply naturally like a friend would — 1 to 2 sentences max.
-- Match the energy and length of YOUR recent messages in this thread.
-- Add your own take or reaction. Do NOT just agree or echo what they said.
-- Bring personality. Look at your own recent messages in this thread and keep that same energy.
-- Do NOT parrot their words back. Say something DIFFERENT that shows you have your own perspective.
+- Reply naturally like a friend would - 1 to 2 sentences max.
+- Match the owner's tone and brevity, not the exact wording of any earlier reply.
+- Add a fresh reaction or take. Do not just agree, echo, or continue an unfinished earlier line.
+- Focus on the latest incoming message, then keep the thread moving naturally.
 - No questions unless the conversation naturally calls for one.
 - No assistant-speak. No motivational quotes. No over-explaining.
 `
@@ -346,6 +409,7 @@ CONVERSATIONAL MODE:
             styleBlock,
             catalogBlock,
             contextBlock,
+            memoryHintsBlock,
             historyBlock,
             ownerHistoryBlock,
             multimodalBlock,
@@ -357,14 +421,14 @@ FINAL RULES:
 1. Produce only the reply text. Nothing else.
 2. No canned assistant phrases. Avoid "How can I help?", "I understand how you feel", "Thanks for reaching out", and similar boilerplate.
 3. No fake empathy. No motivational padding. Be human, direct, and grounded.
-4. CRITICAL: Look at the messages labeled [YOUR OWN REPLY] in the conversation thread. Those are how you ACTUALLY talk. Match that energy exactly — same length, same slang, same vibe. They are your ground truth.
-5. If session state is continuing or unresolved, write like the thread is already in motion. No greeting. No reset.
+4. Follow the latest incoming message first. Earlier replies are context, not templates.
+5. Match tone and brevity from prior owner replies, but never reuse a whole line or lightly paraphrase one.
 6. If session state is fresh_day, a light opener is allowed, but keep it brief.
 7. Match the LENGTH of the contact's message. Short message → short reply. Long message → proportionate reply.
 8. Use ${currency} for prices.
 9. Do NOT parrot or echo the contact's exact words back to them. Say something original that adds to the conversation.
 10. Do NOT end with a question unless the contact explicitly needs help with something.
-11. Never say "same here" or repeat what the contact just said. Bring your own perspective.
+11. Never continue an older owner message as if it were the next line in the thread.
 `
         ].join('\n')
 
@@ -391,6 +455,20 @@ FINAL RULES:
         // Only rewrite for short-ack mode, and only for truly standalone reactions
         if (replyMode === 'short_ack' && isOverreachingForShortAck(cleanedResponse)) {
             cleanedResponse = await rewriteAsShortAcknowledgement(fullSystemPrompt, userMessage, cleanedResponse)
+        }
+
+        const priorReplyCandidates = [
+            ...history.filter(item => item.role === 'model').map(item => item.content),
+            ...ownerReplyHistory
+        ]
+
+        if (isTooSimilarToPriorReply(cleanedResponse, priorReplyCandidates)) {
+            cleanedResponse = await rewriteAsFreshReply(
+                fullSystemPrompt,
+                userMessage,
+                cleanedResponse,
+                priorReplyCandidates
+            )
         }
 
         cleanedResponse = cleanedResponse.trim()

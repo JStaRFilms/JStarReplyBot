@@ -8,7 +8,7 @@ import { getSettings, incrementStats, getDrafts as getDbDrafts, addDraft as addD
 import { generateAIReply } from './ai-engine'
 import { analyzeMedia, createMultimodalAttachment, type MultimodalAttachment } from './services/multimodal.service'
 import { SmartQueueService } from './services/queue.service'
-import { embedMessage, recallMemory, getRecentHistory } from './services/conversation-memory.service'
+import { embedMessage, getRecentHistory, recallMemory } from './services/conversation-memory.service'
 import { conversationJudgeService } from './services/conversation-judge.service'
 import { ownerInterceptService } from './services/owner-intercept.service'
 import { styleProfileService } from './services/style-profile.service'
@@ -467,61 +467,58 @@ export class WhatsAppClient {
 
             log('INFO', `[SmartQueue] Processing aggregated query (${messages.length} msgs) from ${contactName}: "${(combinedQuery || combinedMultimodal || effectiveQuery).substring(0, 50)}..."`)
 
-            // ========== CONVERSATION MEMORY: Embed User Message ==========
-            if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
-                try {
-                    await embedMessage(contactNumber, 'user', effectiveQuery, combinedMultimodal || undefined)
-                } catch (embedError) {
-                    log('WARN', `Failed to embed user message: ${embedError}`)
-                }
-            }
-
             // ========== CONVERSATION MEMORY: Semantic + Recent Recall ==========
             let history: { role: 'user' | 'model'; content: string }[] = []
+            let memoryHints: string[] = []
             const ownerReplyHistory: string[] = []
             try {
                 if (features.memory.enabled && settings.conversationMemory?.enabled !== false) {
-                    // Use semantic memory for relevant context
-                    const semanticMemories = await recallMemory(contactNumber, combinedQuery, 5)
-                    const recentMemories = await getRecentHistory(contactNumber, 5)
+                    const semanticQuery = combinedQuery || combinedMultimodal || effectiveQuery
+                    const [semanticMemories, recentMemoriesRaw] = await Promise.all([
+                        recallMemory(contactNumber, semanticQuery, 5),
+                        getRecentHistory(contactNumber, 8)
+                    ])
 
-                    // Merge: prioritize semantic, dedupe by text
-                    const seenTexts = new Set<string>()
-                    const mergedHistory: { role: 'user' | 'model'; content: string }[] = []
+                    const recentMemories = recentMemoriesRaw
+                        .filter(mem => !(mem.role === 'user' && mem.text === effectiveQuery))
+                        .sort((a, b) => a.timestamp - b.timestamp)
 
-                    // Add semantic matches first (most relevant)
-                    for (const mem of semanticMemories) {
-                        if (!seenTexts.has(mem.text)) {
-                            seenTexts.add(mem.text)
-                            const content = mem.mediaContext
-                                ? `${mem.text}\n[Media: ${mem.mediaContext}]`
-                                : mem.text
-                            if (mem.role === 'owner') {
-                                ownerReplyHistory.push(content)
-                            } else {
-                                const role = mem.role === 'assistant' ? 'model' : 'user'
-                                mergedHistory.push({ role, content })
-                            }
-                        }
-                    }
-
-                    // Add recent messages for continuity (if not already seen)
                     for (const mem of recentMemories) {
-                        if (!seenTexts.has(mem.text)) {
-                            seenTexts.add(mem.text)
+                        const content = mem.mediaContext
+                            ? `${mem.text}\n[Media: ${mem.mediaContext}]`
+                            : mem.text
+
+                        if (mem.role === 'owner') {
+                            ownerReplyHistory.push(content)
+                            continue
+                        }
+
+                        history.push({
+                            role: mem.role === 'assistant' ? 'model' : 'user',
+                            content
+                        })
+                    }
+
+                    const recentMemoryKeys = new Set(
+                        recentMemories.map(mem => `${mem.role}:${mem.text}:${mem.mediaContext}`)
+                    )
+
+                    memoryHints = semanticMemories
+                        .filter(mem => !recentMemoryKeys.has(`${mem.role}:${mem.text}:${mem.mediaContext}`))
+                        .sort((a, b) => b.relevance - a.relevance)
+                        .slice(0, 4)
+                        .map(mem => {
+                            const prefix = mem.role === 'assistant'
+                                ? 'Earlier owner reply'
+                                : mem.role === 'owner'
+                                    ? 'Earlier manual owner message'
+                                    : 'Earlier contact message'
                             const content = mem.mediaContext
                                 ? `${mem.text}\n[Media: ${mem.mediaContext}]`
                                 : mem.text
-                            if (mem.role === 'owner') {
-                                ownerReplyHistory.push(content)
-                            } else {
-                                const role = mem.role === 'assistant' ? 'model' : 'user'
-                                mergedHistory.push({ role, content })
-                            }
-                        }
-                    }
+                            return `${prefix}: ${content}`
+                        })
 
-                    history = mergedHistory
                     log('DEBUG', `[Memory] Retrieved ${semanticMemories.length} semantic + ${recentMemories.length} recent memories for ${contactName}`)
                 } else {
                     // Fallback: Use legacy fetchMessages approach
@@ -534,10 +531,13 @@ export class WhatsAppClient {
                             const context = await getMessageContext(m.id._serialized)
                             const role = m.fromMe ? 'model' : 'user'
                             const content = context ? `${m.body}\n[Context: ${context}]` : m.body
-                            return { role, content } as { role: 'user' | 'model'; content: string }
+                            const timestamp = typeof m.timestamp === 'number' ? m.timestamp * 1000 : 0
+                            return { role, content, timestamp } as { role: 'user' | 'model'; content: string; timestamp: number }
                         })
 
-                    history = await Promise.all(historyPromises)
+                    history = (await Promise.all(historyPromises))
+                        .sort((a, b) => a.timestamp - b.timestamp)
+                        .map(({ role, content }) => ({ role, content }))
                 }
             } catch (histError) {
                 log('WARN', `Failed to fetch history: ${histError}`)
@@ -549,6 +549,14 @@ export class WhatsAppClient {
                     ? `${ownerContext.ownerMessage}\n${ownerContext.ownerMediaContext}`
                     : ownerContext.ownerMessage
                 ownerReplyHistory.unshift(ownerFullMessage)
+            }
+
+            if (features.memory.enabled && settings.conversationMemory?.enabled !== false && !hasMultimodalAttachments) {
+                try {
+                    await embedMessage(contactNumber, 'user', effectiveQuery, combinedMultimodal || undefined)
+                } catch (embedError) {
+                    log('WARN', `Failed to embed user message: ${embedError}`)
+                }
             }
 
 
@@ -635,6 +643,7 @@ export class WhatsAppClient {
                 userMessage: combinedQuery,
                 systemPrompt: settings.systemPrompt,
                 history,
+                memoryHints,
                 multimodalContext: combinedMultimodal,
                 multimodalAttachments: combinedAttachments,
                 styleContext,
