@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Users, MessageCircle, Clock, Target, Edit3, X, AlertOctagon, Trash2 } from 'lucide-react'
+import { Users, MessageCircle, Clock, Target, Edit3, X, AlertOctagon, Trash2, MinusCircle } from 'lucide-react'
 import { useStatsStore, useDraftsStore, useSettingsStore, useFeedStore } from '../store'
 import { MetricCard } from '../components/MetricCard'
 import { SmartQueueWidget } from '../components/SmartQueueWidget'
@@ -13,6 +13,9 @@ export default function Home() {
     const { events: processedEvents, addEvent, clearFeed } = useFeedStore()
 
     const [queueItems, setQueueItems] = useState<QueueBufferItem[]>([])
+    const approvalItems = [...drafts].sort((a, b) => b.createdAt - a.createdAt)
+    const skippedCount = approvalItems.filter(item => item.status === 'skipped').length
+    const draftCount = approvalItems.filter(item => item.status === 'draft').length
 
     // Listen for Queue Events
     useEffect(() => {
@@ -151,24 +154,36 @@ export default function Home() {
                             <h3 className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
                                 <Edit3 className="w-4 h-4 text-indigo-500" /> Needs Approval
                             </h3>
-                            {drafts.length > 0 && (
+                            {approvalItems.length > 0 && (
                                 <span className="bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 text-xs font-bold px-2 py-0.5 rounded-full">
-                                    {drafts.length}
+                                    {approvalItems.length}
                                 </span>
                             )}
                         </div>
 
-                        {drafts.length === 0 ? (
+                        {approvalItems.length === 0 ? (
                             <div className="glass p-6 rounded-xl text-center border-dashed border-2 border-slate-200 dark:border-white/5">
-                                <p className="text-slate-400 text-sm">No drafts pending approval.</p>
+                                <p className="text-slate-400 text-sm">No drafts or skipped messages waiting for review.</p>
                             </div>
                         ) : (
                             <div className="space-y-4 max-h-[400px] overflow-y-auto pr-1">
-                                {drafts.map(draft => (
-                                    <div key={draft.id} className="glass p-5 rounded-xl border-l-4 border-l-indigo-500 relative">
+                                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                                    <span>{draftCount} draft{draftCount === 1 ? '' : 's'}</span>
+                                    <span>•</span>
+                                    <span>{skippedCount} skipped</span>
+                                </div>
+                                {approvalItems.map(draft => (
+                                    <div
+                                        key={draft.id}
+                                        className={`glass p-5 rounded-xl border-l-4 relative ${draft.status === 'skipped' ? 'border-l-slate-400' : 'border-l-indigo-500'}`}
+                                    >
                                         <div className="flex justify-between mb-2">
                                             <span className="text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1">
-                                                {draft.sentiment === 'high' && <AlertOctagon className="w-3 h-3 text-rose-500" />}
+                                                {draft.status === 'draft' && draft.sentiment === 'high' && <AlertOctagon className="w-3 h-3 text-rose-500" />}
+                                                {draft.status === 'skipped' && <MinusCircle className="w-3 h-3 text-slate-500" />}
+                                                <span className={`px-1.5 py-0.5 rounded ${draft.status === 'skipped' ? 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200' : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300'}`}>
+                                                    {draft.status === 'skipped' ? 'SKIPPED' : 'DRAFT'}
+                                                </span>
                                                 {draft.isHandover && (
                                                     <span className="bg-rose-500 text-white px-1.5 py-0.5 rounded animate-pulse">
                                                         HUMAN NEEDED
@@ -185,29 +200,49 @@ export default function Home() {
                                         </div>
 
                                         <div className="mb-3">
-                                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">User asked:</p>
+                                            <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">
+                                                {draft.status === 'skipped' ? 'Skipped message:' : 'User asked:'}
+                                            </p>
                                             <p className="text-sm font-medium text-slate-900 dark:text-white line-clamp-2">
                                                 "{draft.query}"
                                             </p>
                                         </div>
 
-                                        <div className="space-y-2">
-                                            <textarea
-                                                className="w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 text-xs border border-slate-200 dark:border-white/10 focus:ring-2 ring-indigo-500/20 outline-none transition-all resize-none"
-                                                rows={3}
-                                                defaultValue={draft.proposedReply}
-                                                id={`text-${draft.id}`}
-                                            />
-                                            <button
-                                                onClick={() => {
-                                                    const el = document.getElementById(`text-${draft.id}`) as HTMLTextAreaElement
-                                                    handleApproveDraft(draft.id, el.value)
-                                                }}
-                                                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded-lg text-xs font-bold transition-all shadow-lg shadow-indigo-500/20 hover:shadow-indigo-500/30 active:scale-95"
-                                            >
-                                                Approve & Send
-                                            </button>
-                                        </div>
+                                        {draft.status === 'skipped' ? (
+                                            <div className="space-y-2">
+                                                <div className="bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 border border-slate-200 dark:border-white/10">
+                                                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1">
+                                                        Why it was skipped
+                                                    </p>
+                                                    <p className="text-sm text-slate-700 dark:text-slate-300">
+                                                        {draft.skipReason || draft.handoverReason || 'No reply was sent for this message.'}
+                                                    </p>
+                                                </div>
+                                                {draft.judgeSummary && (
+                                                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                                                        {draft.judgeSummary}
+                                                    </p>
+                                                )}
+                                            </div>
+                                        ) : (
+                                            <div className="space-y-2">
+                                                <textarea
+                                                    className="w-full bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 text-xs border border-slate-200 dark:border-white/10 focus:ring-2 ring-indigo-500/20 outline-none transition-all resize-none"
+                                                    rows={3}
+                                                    defaultValue={draft.proposedReply}
+                                                    id={`text-${draft.id}`}
+                                                />
+                                                <button
+                                                    onClick={() => {
+                                                        const el = document.getElementById(`text-${draft.id}`) as HTMLTextAreaElement
+                                                        handleApproveDraft(draft.id, el.value)
+                                                    }}
+                                                    className="w-full bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded-lg text-xs font-bold transition-all shadow-lg shadow-indigo-500/20 hover:shadow-indigo-500/30 active:scale-95"
+                                                >
+                                                    Approve & Send
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 ))}
                             </div>

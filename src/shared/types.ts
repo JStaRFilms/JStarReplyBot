@@ -188,9 +188,12 @@ export interface StyleProfile {
     perChat: Record<string, PerChatStyle>
 }
 
-// ============ Draft Message ============
+// ============ Approval Queue ============
+export type ApprovalItemStatus = 'draft' | 'skipped'
+
 export interface DraftMessage {
     id: string
+    status: ApprovalItemStatus
     chatId: string
     contactName: string
     contactNumber: string
@@ -198,6 +201,7 @@ export interface DraftMessage {
     query: string
     proposedReply: string
     sentiment: 'low' | 'medium' | 'high'
+    skipReason?: string
     isHandover?: boolean
     handoverReason?: string
     judgeSummary?: string

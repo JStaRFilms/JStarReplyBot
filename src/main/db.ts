@@ -25,6 +25,15 @@ interface DatabaseSchema {
     styleProfile: StyleProfile
 }
 
+function normalizeApprovalItem(draft: DraftMessage): DraftMessage {
+    return {
+        ...draft,
+        status: draft.status || 'draft',
+        proposedReply: draft.proposedReply || '',
+        sentiment: draft.sentiment || 'medium'
+    }
+}
+
 const defaultData: DatabaseSchema = {
     settings: SettingsSchema.parse({}),
     stats: {
@@ -90,10 +99,13 @@ export async function initDatabase(): Promise<void> {
         ...(rawData.threadStates || {})
     }
 
+    const migratedDrafts = (rawData.drafts || []).map(normalizeApprovalItem)
+
     // Ensure defaults exist (Deep merge for settings and stats)
     db.data = {
         ...defaultData,
         ...rawData,
+        drafts: migratedDrafts,
         threadStates: migratedThreadStates,
         settings: SettingsSchema.parse({
             ...(rawData.settings || {}),
@@ -250,13 +262,13 @@ export async function updateDocument(id: string, updates: Partial<KnowledgeDocum
 export async function getDrafts(): Promise<DraftMessage[]> {
     const db = getDb()
     await db.read()
-    return db.data.drafts || []
+    return (db.data.drafts || []).map(normalizeApprovalItem)
 }
 
 export async function addDraft(draft: DraftMessage): Promise<void> {
     const db = getDb()
     await db.read()
-    db.data.drafts.push(draft)
+    db.data.drafts.push(normalizeApprovalItem(draft))
     await db.write()
 }
 
@@ -272,7 +284,7 @@ export async function updateDraft(id: string, updates: Partial<DraftMessage>): P
     await db.read()
     const idx = db.data.drafts.findIndex(d => d.id === id)
     if (idx !== -1) {
-        db.data.drafts[idx] = { ...db.data.drafts[idx], ...updates } as DraftMessage
+        db.data.drafts[idx] = normalizeApprovalItem({ ...db.data.drafts[idx], ...updates } as DraftMessage)
         await db.write()
     }
 }
